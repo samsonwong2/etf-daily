@@ -35,6 +35,14 @@ _OVERLAY_HTML_MARK = re.compile(
     r"_(fig\d|oracle|aux_edge|hard_touch|near_edge)", re.IGNORECASE
 )
 
+
+def is_listing_overlay(name: str) -> bool:
+    """Research pages are not the primary from-listing HTML.
+
+    Matches figN, oracle, aux_edge, hard_touch, and near_edge in the file stem.
+    """
+    return _OVERLAY_HTML_MARK.search(Path(name).stem) is not None
+
 # One ETF tick is ~1e-3. Stay under that so a revised official bar is redrawn,
 # and above float32 noise so an unchanged bar is kept.
 END_BAR_MATCH_TOL = 1e-5
@@ -55,7 +63,7 @@ def find_listing_html(listing_dir: Path, code: str) -> Path | None:
     code = str(code).upper()
     hits = []
     for p in listing_dir.glob(f"regime_transition_{code}_*_adaptive.html"):
-        if _OVERLAY_HTML_MARK.search(p.stem):
+        if is_listing_overlay(p.name):
             continue
         hits.append(p)
     if not hits:
@@ -711,6 +719,41 @@ def _update_title_g(layout: dict[str, Any], g_by_years: dict[float, float], delt
         layout["title"] = text
 
 
+def _refresh_title_state(layout: dict[str, Any], close: pd.Series, end_date: str) -> bool:
+    """Re-derive title parts that depend on the as-of day.
+
+    Incremental pages copy yesterday's layout, so the MA20 trend line and the
+    ``（start→end）`` span would otherwise stay frozen at the last full build.
+    """
+    from etf_daily.plots.plot_regime_transition_example import (
+        TREND_NOTE_RE,
+        trend_note_html,
+        trend_state_summary,
+    )
+
+    title = layout.get("title")
+    if isinstance(title, dict):
+        text = str(title.get("text") or "")
+    elif isinstance(title, str):
+        text = title
+    else:
+        return False
+    end = pd.Timestamp(end_date).normalize()
+    new = TREND_NOTE_RE.sub(
+        lambda _m: trend_note_html(trend_state_summary(close, end)), text, count=1
+    )
+    new = re.sub(
+        r"(（\d{4}-\d{2}-\d{2}→)\d{4}-\d{2}-\d{2}(）)",
+        lambda m: m.group(1) + end.strftime("%Y-%m-%d") + m.group(2),
+        new,
+        count=1,
+    )
+    if new == text:
+        return False
+    layout["title"] = {**title, "text": new} if isinstance(title, dict) else new
+    return True
+
+
 def _customdata_text(cell: Any) -> str:
     if cell is None:
         return ""
@@ -1067,6 +1110,60 @@ def _append_fig6_nav(
         break
 
 
+def _patch_hover_realized_cagr(text: str, realized_cagr: float) -> str:
+    """Replace an existing ``当日实现年化`` percentage. Leave the line untouched otherwise."""
+    from etf_daily.plots.plot_regime_transition_example import _fmt_vol
+
+    if not np.isfinite(realized_cagr) or "当日实现年化" not in text:
+        return text
+    return re.sub(
+        r"(当日实现年化\([^)]+\)=)-?[\d.]+%",
+        lambda m: f"{m.group(1)}{_fmt_vol(realized_cagr)}",
+        text,
+        count=1,
+    )
+
+
+def _patch_legend_realized_cagr(name: str, realized_cagr: float) -> str:
+    """Legend end-of-series realized CAGR uses one decimal, matching the full-page draw."""
+    if not name or not np.isfinite(realized_cagr) or "实现CAGR≈" not in name:
+        return name
+    return re.sub(
+        r"(实现CAGR≈)-?[\d.]+%",
+        rf"\g<1>{float(realized_cagr):.1%}",
+        name,
+        count=1,
+    )
+
+
+def _refresh_past_realized_cagr(tr: dict[str, Any], realized: np.ndarray) -> None:
+    """Rewrite ``当日实现年化`` on bars already in the trace.
+
+    ``realized`` includes the new bar, so it is one longer than ``customdata``.
+    A length mismatch or a non-finite day leaves that row as it was.
+    """
+    raw = tr.get("customdata")
+    if raw is None or len(realized) < 2:
+        return
+    cells = _as_1d_list(raw)
+    if len(cells) != len(realized) - 1:
+        return
+    nested = bool(cells) and isinstance(cells[0], (list, tuple))
+    changed = False
+    for i, cell in enumerate(cells):
+        value = float(realized[i])
+        if not np.isfinite(value):
+            continue
+        text = _customdata_text(cell)
+        patched = _patch_hover_realized_cagr(text, value)
+        if patched == text:
+            continue
+        cells[i] = [patched] if nested else patched
+        changed = True
+    if changed:
+        tr["customdata"] = cells
+
+
 def _patch_trail_path_hover(
     prev: str,
     *,
@@ -1079,6 +1176,7 @@ def _patch_trail_path_hover(
     ewma_pct: float,
     asset_name: str | None,
     window_cum: float | None = None,
+    realized_cagr: float | None = None,
 ) -> str:
     from etf_daily.plots.plot_regime_transition_example import (
         _fmt_signed_path_percentile,
@@ -1126,6 +1224,8 @@ def _patch_trail_path_hover(
             lambda m, gg=g: f"{m.group(1)}{_fmt_vol(gg)}",
             s,
         )
+    if realized_cagr is not None:
+        s = _patch_hover_realized_cagr(s, float(realized_cagr))
     return s
 
 
@@ -1149,6 +1249,7 @@ def append_fair_path_bar(
         causal_path_residual_signed_percentile,
         ewma_path_residual_signed_percentile,
         rail_min_bars,
+        trailing_realized_cagr_series,
     )
 
     px_new = float(ohlcv_last["$close"])
@@ -1263,6 +1364,13 @@ def append_fair_path_bar(
         g_this = float(g_by.get(float(years), float("nan")))
         cum_s = _window_cum_return(close, float(years))
         last_cum = float(cum_s.iloc[-1]) if len(cum_s) else float("nan")
+        realized = trailing_realized_cagr_series(close, trail_years=float(years))
+        realized_arr = pd.to_numeric(realized, errors="coerce").to_numpy(dtype=float)
+        last_realized = float(realized_arr[-1]) if len(realized_arr) else float("nan")
+        _refresh_past_realized_cagr(path_tr, realized_arr)
+        if np.isfinite(last_realized):
+            path_tr["name"] = _patch_legend_realized_cagr(str(path_tr.get("name") or ""), last_realized)
+        cd = _as_1d_list(path_tr.get("customdata"))
         new_hover = _patch_trail_path_hover(
             _customdata_text(cd[-1]),
             new_ts=new_ts,
@@ -1274,6 +1382,7 @@ def append_fair_path_bar(
             ewma_pct=last_ewma,
             asset_name=asset_name,
             window_cum=last_cum,
+            realized_cagr=last_realized,
         )
         _append_customdata(path_tr, new_hover)
 
@@ -1901,6 +2010,7 @@ def try_incremental_html(
     if gap == "same":
         changed = _catch_up_all_ewma_rails(traces, trails)
         changed = _sync_fig1_shapes() or changed
+        changed = _refresh_title_state(layout, new_close, end_date) or changed
         if changed:
             fig = go.Figure(data=traces, layout=layout)
             out_path.parent.mkdir(parents=True, exist_ok=True)
@@ -1928,6 +2038,7 @@ def try_incremental_html(
         erp_ann=erp_ann,
     )
     _update_title_g(layout, g_by, d_by)
+    _refresh_title_state(layout, new_close, end_date)
     if aev:
         _add_trade_markers(
             traces,

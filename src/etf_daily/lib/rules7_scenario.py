@@ -31,7 +31,7 @@ RAIL_MIN_BARS = 63
 ANN_BARS = 252.0
 GAP_WINDOWS = (5, 20)
 
-_ANCHOR_CACHE: dict[tuple[str, str], pd.Series] = {}
+_ANCHOR_CACHE: dict[tuple[str, int], pd.Series] = {}
 
 
 def move_grid() -> np.ndarray:
@@ -40,20 +40,26 @@ def move_grid() -> np.ndarray:
 
 
 def load_anchor_close(listing: Path, anchor_code: str) -> pd.Series:
-    """Anchor close from the listing HTML, cached per process."""
-    key = (str(listing), anchor_code.upper())
-    cached = _ANCHOR_CACHE.get(key)
-    if cached is not None:
-        return cached
+    """Anchor close from the listing HTML, cached per process.
+
+    The parse itself is shared with ``build_feature_frame`` via
+    ``load_regime_ohlcv_cached`` (path + mtime). This dict only keeps the
+    float series so a later scenario call does not copy the frame again.
+    """
     from etf_daily.lib.fair_path_band_signals import (
         find_regime_html,
-        load_ohlcv_from_regime_html,
+        load_regime_ohlcv_cached,
     )
 
     html = find_regime_html(Path(listing), anchor_code.upper())
     if html is None:
         raise FileNotFoundError(f"anchor {anchor_code} missing under {listing}")
-    close, _ohlcv = load_ohlcv_from_regime_html(html)
+    html = Path(html).expanduser().resolve()
+    key = (str(html), html.stat().st_mtime_ns)
+    cached = _ANCHOR_CACHE.get(key)
+    if cached is not None:
+        return cached
+    close, _ohlcv = load_regime_ohlcv_cached(html)
     _ANCHOR_CACHE[key] = close.astype(float)
     return _ANCHOR_CACHE[key]
 

@@ -298,22 +298,24 @@ def early_down_flags_frame(
     peak = below & (p60 <= -0.06) & np.isfinite(dd) & (dd <= -0.08)
     classic = bear & below & (p60 <= -0.06) & (p20 <= 0.0)
     early = soft | peak
-    levels: list[str] = []
-    reasons: list[str] = []
+    # Same rule as classify_early_down_level: early + regime down → watch, else alert.
+    is_down = np.fromiter(
+        (str(v).lower() == "down" for v in np.asarray(labs, dtype=object)),
+        dtype=bool,
+        count=n,
+    )
+    levels = np.where(early, np.where(is_down, "watch", "alert"), "none").tolist()
+    reasons = [""] * n
     for i in range(n):
-        fl = EarlyDownFlags(
-            soft_bear=bool(soft[i]),
-            peak8=bool(peak[i]),
-            classic_bear=bool(classic[i]),
-            prior20=float(p20[i]),
-            prior60=float(p60[i]),
-            dd20_high=float(dd[i]) if np.isfinite(dd[i]) else float("nan"),
-            close=float(close[i]) if np.isfinite(close[i]) else float("nan"),
-            ma20=float(ma20[i]) if np.isfinite(ma20[i]) else float("nan"),
-            ma60=float(ma60[i]) if np.isfinite(ma60[i]) else float("nan"),
-        )
-        levels.append(classify_early_down_level(fl, str(labs[i])))
-        reasons.append("|".join(fl.reasons()))
+        parts: list[str] = []
+        if soft[i]:
+            parts.append("soft_bear")
+        if peak[i]:
+            parts.append("peak8")
+        if classic[i]:
+            parts.append("classic_bear")
+        if parts:
+            reasons[i] = "|".join(parts)
     return pd.DataFrame(
         {
             "as_of": as_of,
@@ -347,21 +349,28 @@ def detect_early_down_runs(
     want = set(levels)
     runs: list[dict[str, Any]] = []
     active: dict[str, Any] | None = None
-    for _, r in frame.iterrows():
-        level = str(r["level"])
-        d = pd.Timestamp(r["as_of"]).strftime("%Y-%m-%d")
+    level_arr = frame["level"].to_numpy()
+    as_of_arr = frame["as_of"].to_numpy()
+    reason_arr = frame["reasons"].to_numpy()
+    close_arr = frame["close"].to_numpy()
+    regime_arr = frame["regime"].to_numpy()
+    for i in range(len(frame)):
+        level = str(level_arr[i])
+        d = pd.Timestamp(as_of_arr[i]).strftime("%Y-%m-%d")
         if level in want:
             if active is None or active["level"] != level:
                 if active is not None:
                     runs.append(active)
+                close_v = close_arr[i]
+                reason_v = reason_arr[i]
                 active = {
                     "level": level,
                     "start": d,
                     "end": d,
                     "n_bars": 1,
-                    "reasons": str(r["reasons"] or ""),
-                    "px_start": float(r["close"]) if pd.notna(r["close"]) else float("nan"),
-                    "regime_start": str(r["regime"]),
+                    "reasons": str(reason_v or ""),
+                    "px_start": float(close_v) if pd.notna(close_v) else float("nan"),
+                    "regime_start": str(regime_arr[i]),
                 }
             else:
                 active["end"] = d

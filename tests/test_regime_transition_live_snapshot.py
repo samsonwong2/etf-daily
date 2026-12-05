@@ -358,6 +358,60 @@ def test_codes_requiring_live_coverage_skips_historical_only():
     assert skipped == ["SZ159616"]
 
 
+def test_fetch_fills_codes_missing_from_etf_category_via_sina_hq():
+    """Sina ETF category list omits some listed funds; symbol quotes still have a bar."""
+    category = pd.DataFrame(
+        [
+            {
+                "代码": "513310",
+                "最新价": 5.50,
+                "今开": 5.20,
+                "最高": 5.60,
+                "最低": 5.10,
+                "成交额": 1.2e8,
+                "昨收": 5.40,
+                "涨跌幅": 1.85,
+            }
+        ]
+    )
+    payload = (
+        'var hq_str_sh517400="黄金股ETF国泰,1.370,1.395,1.321,1.378,1.321,1.321,1.322,'
+        '49131500,66085201.000,136400,1.321,2026-11-12,14:00:26,00,";\n'
+        'var hq_str_sh520600="港股通汽车ETF广发,0.847,0.851,0.829,0.848,0.829,0.829,0.830,'
+        '1,2,2026-11-11,14:00:25,00,";\n'
+        'var hq_str_sz159509="";\n'
+        'var hq_str_sz159312="恒指基金,0,1.131,0,0,0,0,0,0,0,2026-11-12,14:00:12,00,";\n'
+    )
+    frame = fetch_akshare_etf_spot_ohlcv(
+        ["SH513310", "SH517400", "SH520600", "SZ159509", "SZ159312"],
+        as_of="2026-11-12",
+        captured_at="2026-11-12T14:00:26",
+        spot_df=category,
+        quote_payload=payload,
+    )
+    assert set(frame["code"]) == {"SH513310", "SH517400", "SZ159312"}
+    row = frame.set_index("code").loc["SH517400"]
+    assert row["source"] == "sina_hq_spot"
+    assert row["open"] == pytest.approx(1.370)
+    assert row["close"] == pytest.approx(1.321)
+    assert row["high"] == pytest.approx(1.378)
+    assert row["low"] == pytest.approx(1.321)
+    assert row["pre_close"] == pytest.approx(1.395)
+    assert row["volume"] == pytest.approx(66085201.0)
+    assert row["pct_chg"] == pytest.approx((1.321 / 1.395 - 1.0) * 100.0)
+    halted = frame.set_index("code").loc["SZ159312"]
+    assert halted["source"] == "sina_hq_spot_halt"
+    assert halted["close"] == pytest.approx(1.131)
+    assert halted["volume"] == pytest.approx(0.0)
+    validate_snapshot(
+        frame,
+        as_of="2026-11-12",
+        required_codes=["SH513310", "SH517400", "SZ159312"],
+        strict_coverage=True,
+        require_today=False,
+    )
+
+
 def test_write_live_snapshot_schema(tmp_path: Path):
     from etf_daily.lib.regime_transition_live_snapshot import (
         SNAPSHOT_COLUMNS,

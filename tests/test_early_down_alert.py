@@ -130,6 +130,61 @@ def test_detect_early_down_runs_and_marks():
     assert "ed_watch" in kinds
 
 
+def _runs_via_iterrows(px: pd.DataFrame) -> list[dict]:
+    """Previous collapse: one Series per bar."""
+    frame = early_down_flags_frame(px)
+    want = {"alert", "watch"}
+    runs: list[dict] = []
+    active: dict | None = None
+    for _, r in frame.iterrows():
+        level = str(r["level"])
+        d = pd.Timestamp(r["as_of"]).strftime("%Y-%m-%d")
+        if level in want:
+            if active is None or active["level"] != level:
+                if active is not None:
+                    runs.append(active)
+                active = {
+                    "level": level,
+                    "start": d,
+                    "end": d,
+                    "n_bars": 1,
+                    "reasons": str(r["reasons"] or ""),
+                    "px_start": float(r["close"]) if pd.notna(r["close"]) else float("nan"),
+                    "regime_start": str(r["regime"]),
+                }
+            else:
+                active["end"] = d
+                active["n_bars"] = int(active["n_bars"]) + 1
+        elif active is not None:
+            runs.append(active)
+            active = None
+    if active is not None:
+        runs.append(active)
+    return runs
+
+
+def test_detect_early_down_runs_matches_iterrows():
+    n = 40
+    dates = pd.bdate_range("2024-01-02", periods=n)
+    close = np.linspace(1.2, 0.7, n)
+    close[-5:] = np.linspace(0.9, 1.1, 5)
+    px = pd.DataFrame(
+        {
+            "as_of": dates,
+            "$close": close,
+            "MA20": close + 0.05,
+            "MA60": close + 0.02,
+            "prior20": np.where(np.arange(n) % 7 == 0, 0.01, -0.03),
+            "prior60": np.where(np.arange(n) < 25, -0.12, 0.02),
+            "regime": np.where(np.arange(n) < 15, "range", np.where(np.arange(n) < 28, "down", "up")),
+        }
+    )
+    got = detect_early_down_runs(px)
+    ref = _runs_via_iterrows(px)
+    assert got == ref
+    assert got
+
+
 def test_write_artifacts_and_markdown(tmp_path):
     rows = [
         build_early_down_alert_row(

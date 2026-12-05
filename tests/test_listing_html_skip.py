@@ -30,10 +30,16 @@ def test_listing_page_ignores_empty_and_side_pages(tmp_path: Path):
     _page(tmp_path, "regime_transition_SZ159915_NAME_20100101_20260930_fig9_adaptive.html")
     _page(tmp_path, "regime_transition_SH518880_NAME_20100101_20260930_fig10_adaptive.html")
     _page(tmp_path, "regime_transition_SH511010_NAME_20100101_20260930_oracle_adaptive.html")
+    _page(tmp_path, "regime_transition_SH512880_NAME_20100101_20260930_aux_edge_adaptive.html")
+    _page(tmp_path, "regime_transition_SH513050_NAME_20100101_20260930_hard_touch_adaptive.html")
+    _page(tmp_path, "regime_transition_SZ159985_NAME_20100101_20260930_near_edge_adaptive.html")
     assert listing_page_exists(tmp_path, "SH510300", "2026-09-30") is False
     assert listing_page_exists(tmp_path, "SZ159915", "2026-09-30") is False
     assert listing_page_exists(tmp_path, "SH518880", "2026-09-30") is False
     assert listing_page_exists(tmp_path, "SH511010", "2026-09-30") is False
+    assert listing_page_exists(tmp_path, "SH512880", "2026-09-30") is False
+    assert listing_page_exists(tmp_path, "SH513050", "2026-09-30") is False
+    assert listing_page_exists(tmp_path, "SZ159985", "2026-09-30") is False
 
 
 def test_listing_codes_to_render_keeps_csv_rows(tmp_path: Path):

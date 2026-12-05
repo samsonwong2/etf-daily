@@ -1429,6 +1429,93 @@ def test_fig11_one_month_trail_min_bars_and_label():
     assert float(g_s.iloc[-1]) < 0.0
 
 
+def test_fig12_fig13_trading_day_trails_are_p95_only():
+    """5/252 and 10/252 are 图12/图13: trading-day labels, expanding P95, no EWMA."""
+    import importlib.util
+    from pathlib import Path
+
+    import numpy as np
+    import pandas as pd
+
+    from etf_daily.lib.regime_transition_plot import compute_volatility_regime_frame
+
+    path = Path("src/etf_daily/plots/plot_regime_transition_example.py")
+    spec = importlib.util.spec_from_file_location("pm_fig12", path)
+    mod = importlib.util.module_from_spec(spec)
+    assert spec.loader is not None
+    spec.loader.exec_module(mod)
+
+    assert mod._trail_horizon_label(5 / 252) == "5个交易日"
+    assert mod._trail_horizon_label(10 / 252) == "10个交易日"
+    assert mod._trail_horizon_label(1.0 / 12.0) == "1个月"
+    assert mod._trail_bar_count(5 / 252) == 5
+    assert mod._trail_bar_count(10 / 252) == 10
+    assert mod._trail_fit_min_bars(5 / 252) == 5
+    assert mod._trail_fit_min_bars(10 / 252) == 10
+    assert mod._trail_envelope_policy(5 / 252) == "expanding"
+    assert mod._trail_envelope_policy(10 / 252) == "expanding"
+    assert mod._trail_envelope_policy(1.0 / 12.0) == "expanding"
+
+    n = 400
+    dates = pd.bdate_range("2024-01-02", periods=n)
+    close = np.exp(np.log(1.08) / 252.0 * np.arange(n, dtype=float))
+    ohlcv = pd.DataFrame(
+        {
+            "datetime": dates,
+            "$open": close,
+            "$high": close * 1.01,
+            "$low": close * 0.99,
+            "$close": close,
+            "$volume": np.full(n, 1e6),
+        }
+    )
+    vol_frame = compute_volatility_regime_frame(
+        mod._asof_close_series(ohlcv), lookback=120
+    )
+    need_frame = pd.DataFrame({"as_of": dates, "r_need_ann": np.full(n, 0.043)})
+    policy_frame = pd.DataFrame(
+        {
+            "as_of": dates,
+            "nav_hold_up": np.linspace(1.0, 1.1, n),
+            "nav_bh": np.linspace(1.0, 1.2, n),
+            "nav_cash": np.ones(n),
+            "nav_policy": np.linspace(1.0, 1.2, n),
+        }
+    )
+    fig = mod.build_candle_volume_vol_figure(
+        ohlcv,
+        vol_frame,
+        need_frame=need_frame,
+        policy_frame=policy_frame,
+        policy_meta={"policy": "bh", "policy_label": "BH"},
+        fair_path_extra_trail_years="1,0.5,0.25,1/12,5/252,10/252",
+    )
+    assert fig.layout.height == 2600 + 400 * 6
+    titles = " ".join(
+        getattr(a, "text", "") or "" for a in (fig.layout.annotations or [])
+    )
+    assert "图11" in titles
+    assert "图12" in titles and "5个交易日" in titles
+    assert "图13" in titles and "10个交易日" in titles
+    names = [getattr(tr, "name", None) for tr in fig.data]
+    assert any(
+        isinstance(name, str) and name.startswith("上轨5个交易日") and "因果P95" in name
+        for name in names
+    )
+    assert any(
+        isinstance(name, str) and name.startswith("上轨10个交易日") and "因果P95" in name
+        for name in names
+    )
+    assert not any(
+        isinstance(name, str) and "5个交易日" in name and "EWMA" in name
+        for name in names
+    )
+    assert not any(
+        isinstance(name, str) and "10个交易日" in name and "EWMA" in name
+        for name in names
+    )
+
+
 def test_fig7_dual_ewma_and_fig9_fig10_ewma_rails():
     """HTML rails: fig7–10 expanding+EWMA overlay; fig11 expanding P95.
 

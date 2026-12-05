@@ -19,19 +19,10 @@ DEFAULT_ALL_PATH = pathlib.Path(C.DEFAULT_ALL_TXT)
 DEFAULT_OUTPUT_PATH = pathlib.Path(C.DEFAULT_CANONICAL_TXT)
 
 
-def _detect_encoding(csv_path: pathlib.Path) -> str:
-    with csv_path.open("rb") as f:
-        raw = f.read(10000)
-    if raw.startswith(b"\xef\xbb\xbf"):
-        return "utf-8"
-    if b"\xbb" in raw or b"\xbc" in raw:
-        return "gbk"
-    return "utf-8"
-
-
 def _read_csv_with_fallback(csv_path: pathlib.Path) -> tuple[pd.DataFrame, str]:
-    encoding = _detect_encoding(csv_path)
-    for enc_try in (encoding, "utf-8", "gbk", "latin-1"):
+    # utf-8-sig first: a UTF-8 byte such as 代 (E4 BB A3) contains 0xBB and must
+    # not be classified as GBK just because that byte appears.
+    for enc_try in ("utf-8-sig", "utf-8", "gbk", "latin-1"):
         try:
             df = pd.read_csv(csv_path, encoding=enc_try, dtype=str)
             return df, enc_try

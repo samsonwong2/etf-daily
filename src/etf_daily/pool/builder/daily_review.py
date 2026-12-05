@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import argparse
 import os
+import sys
 from pathlib import Path
 
 import numpy as np
@@ -26,6 +27,7 @@ from scipy.spatial.distance import squareform
 from . import constants as C
 from .audit import (
     _make_cluster_module_shim,
+    anchor_is_stale,
     build_audit_table,
     build_build_window_metrics,
     build_review_metrics_from_local_qlib,
@@ -201,14 +203,20 @@ def format_members_preview_cn(preview: str, name_map: dict[str, str]) -> str:
     )
 
 
-def format_missed_df_for_markdown(missed_df: pd.DataFrame, name_map: dict[str, str], top_n: int, *, csv_proxy: bool = False) -> pd.DataFrame:
+def format_missed_df_for_markdown(
+    missed_df: pd.DataFrame,
+    name_map: dict[str, str],
+    top_n: int,
+    *,
+    csv_proxy: bool = False,
+    focus_window: int = 20,
+) -> pd.DataFrame:
     if missed_df.empty:
         return missed_df
     show = missed_df.head(top_n).copy()
-    if "best_20d_ret" in show.columns:
-        show["best_20d_ret_pct"] = show["best_20d_ret"].map(
-            lambda x: f"{x * 100:.2f}%" if pd.notna(x) else "-"
-        )
+    ret_col = f"best_{focus_window}d_ret"
+    if ret_col in show.columns:
+        show["best_ret_pct"] = show[ret_col].map(lambda x: f"{x * 100:.2f}%" if pd.notna(x) else "-")
     if "members_preview" in show.columns:
         show["members_preview"] = show["members_preview"].map(
             lambda x: format_members_preview_cn(x, name_map)
@@ -218,11 +226,7 @@ def format_missed_df_for_markdown(missed_df: pd.DataFrame, name_map: dict[str, s
         show["best_name"] = show["best_code"].map(lambda c: lookup_fund_name(c, name_map) if c else "")
     if "reason_kind" in show.columns:
         show["reason"] = show.apply(
-            lambda row: format_missed_reason_detail(
-                row.get("reason_kind", ""),
-                row.get("drop_seed_codes", ""),
-                name_map,
-            ),
+            lambda row: _missed_reason_with_coverage(row, name_map),
             axis=1,
         )
     display_cols = [
@@ -233,26 +237,45 @@ def format_missed_df_for_markdown(missed_df: pd.DataFrame, name_map: dict[str, s
             "members_preview",
             "best_code",
             "best_name",
-            "best_20d_ret_pct",
+            "best_ret_pct",
             "reason",
             "related_selected_clusters",
         ]
         if c in show.columns
     ]
-    out = show[display_cols].rename(
-        columns=MISSED_MD_COLUMN_CN_PROXY if csv_proxy else MISSED_MD_COLUMN_CN
+    rename = dict(MISSED_MD_COLUMN_CN_PROXY if csv_proxy else MISSED_MD_COLUMN_CN)
+    rename["best_ret_pct"] = "簇均日收益(构建窗)" if csv_proxy else f"最强近{focus_window}日收益"
+    return show[display_cols].rename(columns=rename)
+
+
+def _missed_reason_with_coverage(row: pd.Series, name_map: dict[str, str]) -> str:
+    detail = format_missed_reason_detail(
+        row.get("reason_kind", ""),
+        row.get("drop_seed_codes", ""),
+        name_map,
     )
-    return out
+    covered = str(row.get("covered_selection_clusters") or "").strip()
+    if covered and covered.lower() != "nan":
+        labels = "、".join(part.strip() for part in covered.split("|") if part.strip())
+        if labels:
+            return f"{detail}；已由 selection 簇 {labels} 覆盖"
+    return detail
 
 
-def format_rep_lag_df_for_markdown(rep_lag_df: pd.DataFrame, name_map: dict[str, str], top_n: int) -> pd.DataFrame:
+def format_rep_lag_df_for_markdown(
+    rep_lag_df: pd.DataFrame,
+    name_map: dict[str, str],
+    top_n: int,
+    *,
+    focus_window: int = 20,
+) -> pd.DataFrame:
     if rep_lag_df.empty:
         return rep_lag_df
     show = rep_lag_df.head(top_n).copy()
     pct_map = {
-        "selected_20d_ret": "selected_pct",
-        "best_20d_ret": "best_pct",
-        "regret_20d": "regret_pct",
+        f"selected_{focus_window}d_ret": "selected_pct",
+        f"best_{focus_window}d_ret": "best_pct",
+        f"regret_{focus_window}d": "regret_pct",
     }
     for src, dst in pct_map.items():
         if src in show.columns:
@@ -275,15 +298,22 @@ def format_rep_lag_df_for_markdown(rep_lag_df: pd.DataFrame, name_map: dict[str,
             "selected_name",
             "best_code",
             "best_name",
-            "selected_pct" if "selected_pct" in show.columns else "selected_20d_ret",
-            "best_pct" if "best_pct" in show.columns else "best_20d_ret",
-            "regret_pct" if "regret_pct" in show.columns else "regret_20d",
-            "rank_20d",
+            "selected_pct" if "selected_pct" in show.columns else f"selected_{focus_window}d_ret",
+            "best_pct" if "best_pct" in show.columns else f"best_{focus_window}d_ret",
+            "regret_pct" if "regret_pct" in show.columns else f"regret_{focus_window}d",
+            f"rank_{focus_window}d",
             "likely_due_to_low_volume",
         ]
         if c in show.columns
     ]
-    return show[display_cols].rename(columns=REP_LAG_MD_COLUMN_CN)
+    rename = dict(REP_LAG_MD_COLUMN_CN)
+    rename["selected_pct"] = f"入选近{focus_window}日收益"
+    rename["best_pct"] = f"最强近{focus_window}日收益"
+    rename[f"rank_{focus_window}d"] = f"簇内{focus_window}日排名"
+    rename[f"selected_{focus_window}d_ret"] = f"入选近{focus_window}日收益"
+    rename[f"best_{focus_window}d_ret"] = f"最强近{focus_window}日收益"
+    rename[f"regret_{focus_window}d"] = "落后幅度"
+    return show[display_cols].rename(columns=rename)
 
 
 def _return_source_label(csv_proxy: bool, bin_fallback: bool) -> str:
@@ -358,16 +388,15 @@ def build_csv_proxy_future_df(mapping_df: pd.DataFrame, windows: list[int]) -> p
     Uses cluster-level ``mean_return`` copied onto every member row in mapping CSV.
     All members inside a cluster therefore share the same proxy value.
     """
-    proxy = pd.to_numeric(mapping_df.get("mean_return", np.nan), errors="coerce")
-    rows = []
-    for code in mapping_df["code"].astype(str):
-        base = proxy[mapping_df["code"].astype(str) == code]
-        val = float(base.iloc[0]) if not base.empty and pd.notna(base.iloc[0]) else np.nan
-        row = {"code": code}
-        for w in windows:
-            row[f"fwd_ret_{w}d"] = val
-        rows.append(row)
-    return pd.DataFrame(rows)
+    out = mapping_df.loc[:, ["code"]].copy()
+    if "mean_return" in mapping_df.columns:
+        out["value"] = pd.to_numeric(mapping_df["mean_return"], errors="coerce")
+    else:
+        out["value"] = np.nan
+    out = out.drop_duplicates(subset="code", keep="first")
+    for window in windows:
+        out[f"fwd_ret_{window}d"] = out["value"]
+    return out.drop(columns="value")
 
 
 def build_csv_proxy_build_metrics(mapping_df: pd.DataFrame) -> pd.DataFrame:
@@ -585,6 +614,79 @@ def add_related_selected_clusters(
     return out
 
 
+def unmatched_hand_codes(mapping_df: pd.DataFrame, hand_codes: list[str]) -> list[str]:
+    mapped = {_code_key(code) for code in mapping_df["code"]}
+    return [code for code in dict.fromkeys(_code_key(code) for code in hand_codes) if code and code not in mapped]
+
+
+def selected_codes_missing_return(
+    hand_codes: list[str],
+    future_df: pd.DataFrame,
+    focus_window: int,
+    matched: set[str],
+) -> list[str]:
+    ret_by_code = _build_forward_return_map(future_df, focus_window)
+    missing: list[str] = []
+    for code in dict.fromkeys(_code_key(code) for code in hand_codes):
+        if not code or code not in matched:
+            continue
+        if pd.isna(ret_by_code.get(code, np.nan)):
+            missing.append(code)
+    return missing
+
+
+def _held_selection_clusters(mapping_df: pd.DataFrame, hand_codes: list[str]) -> set[int]:
+    if "selection_cluster" not in mapping_df.columns:
+        return set()
+    hand_set = {_code_key(code) for code in hand_codes}
+    keys = mapping_df["code"].map(_code_key)
+    selected = mapping_df.loc[keys.isin(hand_set), "selection_cluster"]
+    numeric = pd.to_numeric(selected, errors="coerce").dropna()
+    return {int(value) for value in numeric.tolist()}
+
+
+def _covered_selection_ids(grp: pd.DataFrame, held: set[int]) -> list[int]:
+    if not held or "selection_cluster" not in grp.columns:
+        return []
+    numeric = pd.to_numeric(grp["selection_cluster"], errors="coerce").dropna()
+    return sorted({int(value) for value in numeric.tolist() if int(value) in held})
+
+
+def split_missed_clusters(missed_df: pd.DataFrame) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame]:
+    """Actionable target-count misses, the same kind already covered, and intentional drops."""
+    if missed_df.empty:
+        return missed_df, missed_df, missed_df
+    kind = (
+        missed_df["reason_kind"].astype(str)
+        if "reason_kind" in missed_df.columns
+        else pd.Series("", index=missed_df.index)
+    )
+    if "covered_selection_clusters" in missed_df.columns:
+        covered_text = missed_df["covered_selection_clusters"].fillna("").astype(str).str.strip()
+    else:
+        covered_text = pd.Series("", index=missed_df.index)
+    covered = covered_text.ne("") & covered_text.str.lower().ne("nan")
+    actionable_kind = kind.eq("target_count_not_selected")
+    return (
+        missed_df[actionable_kind & ~covered],
+        missed_df[actionable_kind & covered],
+        missed_df[~actionable_kind],
+    )
+
+
+def _best_kept_out_for_low_volume(selected_row: pd.Series, best_row: pd.Series) -> bool:
+    """True when the stronger code trades less than the code that was kept."""
+    sel_vol = pd.to_numeric(selected_row.get("stock_avg_volume"), errors="coerce")
+    best_vol = pd.to_numeric(best_row.get("stock_avg_volume"), errors="coerce")
+    if pd.notna(sel_vol) and pd.notna(best_vol):
+        return float(best_vol) < float(sel_vol)
+    sel_rank = pd.to_numeric(selected_row.get("volume_rank_in_cluster"), errors="coerce")
+    best_rank = pd.to_numeric(best_row.get("volume_rank_in_cluster"), errors="coerce")
+    if pd.notna(sel_rank) and pd.notna(best_rank):
+        return float(best_rank) > float(sel_rank)
+    return False
+
+
 def build_missed_clusters(
     mapping_df: pd.DataFrame,
     hand_codes: list[str],
@@ -595,8 +697,21 @@ def build_missed_clusters(
 ) -> pd.DataFrame:
     hand_set = {c.upper() for c in hand_codes}
     merged = mapping_df.merge(future_df, on="code", how="left")
+    held_selection = _held_selection_clusters(mapping_df, hand_codes)
     rows: list[dict] = []
     ret_col = f"fwd_ret_{focus_window}d"
+    columns = [
+        "cluster",
+        "n",
+        "members_count",
+        "members_preview",
+        "best_code",
+        "best_name",
+        f"best_{focus_window}d_ret",
+        "reason_kind",
+        "drop_seed_codes",
+        "covered_selection_clusters",
+    ]
 
     for cluster_id, grp in merged.groupby("cluster"):
         members = grp["code"].astype(str).str.upper().tolist()
@@ -607,9 +722,13 @@ def build_missed_clusters(
         if selected_in_cluster:
             continue
 
+        if ret_col not in grp.columns:
+            grp = grp.copy()
+            grp[ret_col] = np.nan
         grp_sorted = grp.sort_values(ret_col, ascending=False, na_position="last")
         best = grp_sorted.iloc[0] if not grp_sorted.empty else None
         reason_kind, drop_seeds = _infer_missed_cluster_reason(grp)
+        covered_ids = _covered_selection_ids(grp, held_selection)
 
         rows.append(
             {
@@ -622,23 +741,12 @@ def build_missed_clusters(
                 f"best_{focus_window}d_ret": float(best[ret_col]) if best is not None and pd.notna(best.get(ret_col)) else np.nan,
                 "reason_kind": reason_kind,
                 "drop_seed_codes": "|".join(drop_seeds),
+                "covered_selection_clusters": "|".join(str(cluster) for cluster in covered_ids),
             }
         )
 
     if not rows:
-        return pd.DataFrame(
-            columns=[
-                "cluster",
-                "n",
-                "members_count",
-                "members_preview",
-                "best_code",
-                "best_name",
-                f"best_{focus_window}d_ret",
-                "reason_kind",
-                "drop_seed_codes",
-            ]
-        )
+        return pd.DataFrame(columns=columns)
     out = pd.DataFrame(rows)
     sort_col = f"best_{focus_window}d_ret"
     return out.sort_values(sort_col, ascending=False, na_position="last")
@@ -677,15 +785,17 @@ def build_rep_lag(
         for _, sel in selected_rows.iterrows():
             sel_code = str(sel["code"]).upper()
             sel_ret = float(sel[ret_col]) if pd.notna(sel.get(ret_col)) else np.nan
-            regret = best_ret - sel_ret if pd.notna(best_ret) and pd.notna(sel_ret) else np.nan
-            rank = int((members[ret_col] >= sel_ret).sum()) if pd.notna(sel_ret) else len(members)
+            if pd.isna(best_ret) or pd.isna(sel_ret):
+                continue
+            regret = best_ret - sel_ret
+            rank = int((members[ret_col] >= sel_ret).sum())
 
             vol_rank = sel.get("volume_rank_in_cluster", np.nan)
-            likely_low_volume = bool(pd.notna(vol_rank) and float(vol_rank) > 1.0)
+            likely_low_volume = _best_kept_out_for_low_volume(sel, best_row)
 
             if rank <= 1:
                 continue
-            if pd.notna(regret) and regret < min_regret:
+            if regret < min_regret:
                 continue
 
             rows.append(
@@ -736,6 +846,33 @@ def write_diff_vs_auto(
     return len(added_df), len(removed_df), diff_path
 
 
+def _append_missed_section(
+    lines: list[str],
+    title: str,
+    frame: pd.DataFrame,
+    name_map: dict[str, str],
+    top_n: int,
+    *,
+    csv_proxy: bool,
+    focus_window: int,
+    empty_text: str,
+) -> None:
+    lines.append(title)
+    lines.append("")
+    if frame.empty:
+        lines.append(empty_text)
+    else:
+        table = format_missed_df_for_markdown(
+            frame,
+            name_map,
+            top_n,
+            csv_proxy=csv_proxy,
+            focus_window=focus_window,
+        )
+        lines.append(_df_to_md_table(table))
+    lines.append("")
+
+
 def build_daily_markdown(
     *,
     review_date: str,
@@ -752,71 +889,129 @@ def build_daily_markdown(
     csv_proxy: bool = False,
     bin_fallback: bool = False,
     generated_at: str | None = None,
+    focus_window: int = 20,
+    anchor_date: str | None = None,
+    anchor_stale: bool = False,
+    unmatched_codes: list[str] | None = None,
+    missing_price_codes: list[str] | None = None,
 ) -> str:
+    unmatched_codes = unmatched_codes or []
+    missing_price_codes = missing_price_codes or []
+    actionable, covered_df, intentional = split_missed_clusters(missed_df)
+    anchor_label = anchor_date or "-"
+    diff_label = f"{added_n} / {removed_n}" if diff_path else "未比较"
     lines = [
         f"# 每日聚类池审查 {review_date}",
         "",
         "## 摘要",
         "",
-        f"| 项目 | 值 |",
-        f"| --- | --- |",
-        f"| 审查日 | {review_date} |",
+        "| 项目 | 值 |",
+        "| --- | --- |",
+        f"| 请求审查日 | {review_date} |",
         f"| 报告生成时间 | {generated_at or '-'} |",
-        f"| 漏族原因口径 | reason_kind + drop_seed_codes（v2） |",
+        "| 漏族原因口径 | reason_kind + drop_seed_codes（v2） |",
         f"| 手工池标的数 | {hand_count} |",
+        f"| 手工池未匹配 mapping | {len(unmatched_codes)} |",
         f"| 全量 mapping 行数 | {mapping_count} |",
-        f"| 漏族（簇内无人选手工池） | {len(missed_df)} |",
-        f"| 代表落后（{20}d 非簇内第1） | {len(rep_lag_df)} |",
-        f"| 相对今日机器池 新增/移除 | {added_n} / {removed_n} |",
+        f"| 漏族（目标池裁剪，未覆盖） | {len(actionable)} |",
+        f"| 漏族（selection 簇已覆盖） | {len(covered_df)} |",
+        f"| 漏族（有意剔除） | {len(intentional)} |",
+        f"| 代表落后（{focus_window}d 非簇内第1） | {len(rep_lag_df)} |",
+        f"| 入选但无{focus_window}日收益 | {len(missing_price_codes)} |",
+        f"| 相对今日机器池 新增/移除 | {diff_label} |",
         f"| 收益数据来源 | {_return_source_label(csv_proxy, bin_fallback)} |",
-        f"| 收益锚点日 | {review_date}（回看 {20} 个交易日） |",
+        f"| 实际收益锚点日 | {anchor_label}（回看 {focus_window} 个交易日） |",
         "",
     ]
+    if anchor_stale and anchor_date:
+        lines.append(f"警告：行情锚点 {anchor_date} 比请求日 {review_date} 落后超过 1 个交易日。")
+        lines.append("")
+    if unmatched_codes:
+        preview = ", ".join(unmatched_codes[:15])
+        suffix = " ..." if len(unmatched_codes) > 15 else ""
+        lines.append(f"手工池未匹配：{preview}{suffix}")
+        lines.append("")
+    if missing_price_codes:
+        preview = ", ".join(missing_price_codes[:15])
+        suffix = " ..." if len(missing_price_codes) > 15 else ""
+        lines.append(f"入选但无近{focus_window}日收益：{preview}{suffix}")
+        lines.append("")
     if diff_path:
         lines.append(f"机器对比报告：[`{diff_path}`]({diff_path})")
         lines.append("")
 
-    lines.append("## 漏族（Top {})".format(top_n))
-    lines.append("")
     lines.append("中文名来自 `fund_list.csv`（基金简称列）。")
     lines.append("")
     if missed_df.empty:
-        lines.append("（无 — 每个 n≥2 的簇在入选池中至少有一只代表）")
+        empty_actionable = "（无 — 每个 n≥2 的簇在入选池中至少有一只代表）"
     else:
-        lines.append(_df_to_md_table(format_missed_df_for_markdown(missed_df, name_map, top_n, csv_proxy=csv_proxy)))
-    lines.append("")
+        empty_actionable = "（无 — 剩余漏族是有意剔除，或已由 selection 簇覆盖）"
+    _append_missed_section(
+        lines,
+        f"## 漏族（Top {top_n}，目标池裁剪且 selection 簇未覆盖）",
+        actionable,
+        name_map,
+        top_n,
+        csv_proxy=csv_proxy,
+        focus_window=focus_window,
+        empty_text=empty_actionable,
+    )
+    if not covered_df.empty:
+        _append_missed_section(
+            lines,
+            f"## 已由 selection 簇覆盖（Top {top_n}）",
+            covered_df,
+            name_map,
+            top_n,
+            csv_proxy=csv_proxy,
+            focus_window=focus_window,
+            empty_text="（无）",
+        )
+    if not intentional.empty:
+        _append_missed_section(
+            lines,
+            f"## 有意剔除（Top {top_n}，规则、类型或历史不足）",
+            intentional,
+            name_map,
+            top_n,
+            csv_proxy=csv_proxy,
+            focus_window=focus_window,
+            empty_text="（无）",
+        )
 
-    lines.append("## 代表落后（Top {}，按 regret_20d）".format(top_n))
+    lines.append(f"## 代表落后（Top {top_n}，按 regret_{focus_window}d）")
     lines.append("")
     if rep_lag_df.empty:
-        lines.append("（无 — 入选标的均为各自簇内近20日收益前列，或落后未达阈值）")
+        lines.append(f"（无 — 入选标的均为各自簇内近{focus_window}日收益前列，或落后未达阈值）")
     else:
-        lines.append(_df_to_md_table(format_rep_lag_df_for_markdown(rep_lag_df, name_map, top_n)))
+        table = format_rep_lag_df_for_markdown(rep_lag_df, name_map, top_n, focus_window=focus_window)
+        lines.append(_df_to_md_table(table))
     lines.append("")
 
     lines.append("## 今日建议")
     lines.append("")
     suggestions: list[str] = []
-    if not missed_df.empty:
-        top_miss = missed_df.iloc[0]
+    if not actionable.empty:
+        top_miss = actionable.iloc[0]
         best_code = str(top_miss.get("best_code", "")).strip().upper()
         best_cn = lookup_fund_name(best_code, name_map) if best_code else ""
         best_label = f"{best_code} {best_cn}".strip() if best_cn else best_code
-        reason_detail = format_missed_reason_detail(
-            str(top_miss.get("reason_kind", "")),
-            str(top_miss.get("drop_seed_codes", "")),
-            name_map,
-        )
+        reason_detail = _missed_reason_with_coverage(top_miss, name_map)
         suggestions.append(
             f"- 漏族：簇 {top_miss['cluster']}（n={top_miss['n']}）无入选代表；"
-            f"近20日最强为 {best_label}；原因：{reason_detail}。"
+            f"近{focus_window}日最强为 {best_label}；原因：{reason_detail}。"
         )
     if not rep_lag_df.empty:
         top_lag = rep_lag_df.iloc[0]
+        regret = pd.to_numeric(top_lag.get(f"regret_{focus_window}d"), errors="coerce")
+        regret_txt = f"{float(regret) * 100:.2f}%" if pd.notna(regret) else "-"
+        if top_lag.get("likely_due_to_low_volume"):
+            volume_note = "更强代码成交量更低，可能因流动性规则保留现代表"
+        else:
+            volume_note = "可考虑替换代表"
         suggestions.append(
             f"- 代表落后：簇 {top_lag['cluster']} 选手 {top_lag['selected_code']}，"
-            f"但 {top_lag['best_code']} 近20日更强（regret≈{top_lag.get('regret_20d', 0)*100:.2f}%）；"
-            f"{'可能因流动性规则保留现代表' if top_lag.get('likely_due_to_low_volume') else '可考虑替换代表'}。"
+            f"但 {top_lag['best_code']} 近{focus_window}日更强（regret≈{regret_txt}）；{volume_note}。"
         )
     if added_n or removed_n:
         suggestions.append(
@@ -849,10 +1044,14 @@ def run_daily_review(args: argparse.Namespace) -> int:
     review_date = pd.Timestamp(args.future_end).strftime("%Y-%m-%d")
     date_tag = pd.Timestamp(args.future_end).strftime("%Y%m%d")
 
+    hand_codes = load_hand_selected_codes(args.selected_csv)
+    if not hand_codes:
+        print(f"[ERROR] Hand pool is empty: {args.selected_csv}", file=sys.stderr)
+        return 2
+
     out_dir = args.out_dir or os.path.join(DEFAULT_OUT_BASE, f"daily_{date_tag}")
     os.makedirs(out_dir, exist_ok=True)
 
-    hand_codes = load_hand_selected_codes(args.selected_csv)
     fund_list_csv = resolve_fund_list_csv(args.shared_config, args.fund_list_csv)
     name_map = load_fund_name_map(fund_list_csv)
     print(f"[INFO] Loaded fund names from {fund_list_csv}")
@@ -866,7 +1065,7 @@ def run_daily_review(args: argparse.Namespace) -> int:
     try:
         state = build_runtime_state(cluster_module, args.mapping_csv, future_end=args.future_end)
         state["mapping_df"] = overlay_hand_selected(state["mapping_df"], hand_codes)
-        state["final_selected"] = list(dict.fromkeys(hand_codes))
+        state["final_selected"] = state["mapping_df"].loc[state["mapping_df"]["selected"], "code"].tolist()
         mapping_df = state["mapping_df"]
         future_df, build_metrics = build_forward_metrics_from_state(
             cluster_module, state, args.future_end, windows
@@ -895,6 +1094,30 @@ def run_daily_review(args: argparse.Namespace) -> int:
             future_df = build_csv_proxy_future_df(mapping_df, windows)
             build_metrics = build_csv_proxy_build_metrics(mapping_df)
             returns = None
+
+    unmatched = unmatched_hand_codes(mapping_df, hand_codes)
+    matched = {_code_key(code) for code in hand_codes} - set(unmatched)
+    if unmatched:
+        preview = ", ".join(unmatched[:10])
+        suffix = " ..." if len(unmatched) > 10 else ""
+        print(
+            f"[WARN] Hand pool {len(hand_codes)} codes, matched {len(matched)}, unmatched: {preview}{suffix}"
+        )
+    else:
+        print(f"[INFO] Hand pool {len(hand_codes)} codes, all matched in mapping")
+    if not matched:
+        print("[ERROR] No hand-pool code is in the mapping.", file=sys.stderr)
+        return 2
+
+    anchor_date = str(future_df.attrs.get("anchor_date") or "") or None
+    anchor_stale = bool(anchor_date) and anchor_is_stale(anchor_date, review_date)
+    if anchor_stale and anchor_date:
+        print(f"[WARN] Price anchor {anchor_date} lags requested {review_date} by more than one business day.")
+    missing_price = selected_codes_missing_return(hand_codes, future_df, focus_window, matched)
+    if missing_price:
+        preview = ", ".join(missing_price[:10])
+        suffix = " ..." if len(missing_price) > 10 else ""
+        print(f"[WARN] {len(missing_price)} selected codes have no {focus_window}d return: {preview}{suffix}")
 
     missed_df = build_missed_clusters(
         mapping_df,
@@ -974,6 +1197,11 @@ def run_daily_review(args: argparse.Namespace) -> int:
         csv_proxy=csv_proxy,
         bin_fallback=bin_fallback,
         generated_at=pd.Timestamp.now().strftime("%Y-%m-%d %H:%M:%S"),
+        focus_window=focus_window,
+        anchor_date=anchor_date,
+        anchor_stale=anchor_stale,
+        unmatched_codes=unmatched,
+        missing_price_codes=missing_price,
     )
     report_path = os.path.join(out_dir, f"daily_cluster_review_{date_tag}.md")
     with open(report_path, "w", encoding="utf-8") as f:

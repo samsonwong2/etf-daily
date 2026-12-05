@@ -635,64 +635,51 @@ def apply_hysteresis_ma60(
     return out
 
 
+def _col_float(px: pd.DataFrame, name: str) -> np.ndarray:
+    return pd.to_numeric(px[name], errors="coerce").to_numpy(dtype=float)
+
+
+def _zero_na(values: np.ndarray) -> np.ndarray:
+    """Missing values become 0. Inf is kept, matching ``pd.notna`` then ``float``."""
+    out = np.array(values, dtype=float, copy=True)
+    missing = pd.isna(out)
+    if bool(missing.any()):
+        out[missing] = 0.0
+    return out
+
+
 def _ma_stack_raw_labels(px: pd.DataFrame, *, soft_hold60: bool) -> list[str]:
     """Raw MA-stack labels. soft_hold60: pullbacks between MA20/MA60 stay with structure.
 
     Range-first (conservative): wider chop/hug bands and no bare C≥MA20→up fallback,
     so low-vol chop stays range instead of flickering into short up/down legs.
+    Chop and the leftover branch are both range, so only the up/down masks are stored.
+    A missing MA20 or MA60 stays range because NaN comparisons are false.
     """
-    raw: list[str] = []
-    for _, r in px.iterrows():
-        if pd.isna(r["MA20"]) or pd.isna(r["MA60"]):
-            raw.append("range")
-            continue
-        c, m20, m60 = float(r["$close"]), float(r["MA20"]), float(r["MA60"])
-        p20 = float(r["prior20"]) if pd.notna(r["prior20"]) else 0.0
-        p60 = float(r["prior60"]) if pd.notna(r["prior60"]) else 0.0
-        band = float(r["band60"]) if pd.notna(r["band60"]) else np.nan
-        hug = abs(m20 - m60) / c < 0.02
-        # Wider chop than before (0.18/0.08): low-vol ETFs default to range.
-        chop = (pd.notna(band) and band < 0.22 and abs(p60) < 0.10) or (
-            hug and abs(p60) < 0.12
+    close = _col_float(px, "$close")
+    m20 = _col_float(px, "MA20")
+    m60 = _col_float(px, "MA60")
+    p20 = _zero_na(_col_float(px, "prior20"))
+    p60 = _zero_na(_col_float(px, "prior60"))
+    if soft_hold60:
+        # Need stack + above MA20 (not just MA60) and some momentum.
+        up = (m20 > m60) & (close > m20) & (close >= m60) & ((p60 >= 0.02) | (p20 >= 0.02))
+        down = (m20 < m60) & (close < m20) & (close <= m60) & ((p60 <= -0.02) | (p20 <= -0.02))
+    else:
+        up = ((m20 > m60) & (close > m20) & (p60 >= 0.03)) | (
+            (m20 > m60) & (close > m20) & (p20 >= 0.03)
         )
-        if soft_hold60:
-            # Need stack + above MA20 (not just MA60) and some momentum.
-            up = (
-                m20 > m60
-                and c > m20
-                and c >= m60
-                and (p60 >= 0.02 or p20 >= 0.02)
-            )
-            down = (
-                m20 < m60
-                and c < m20
-                and c <= m60
-                and (p60 <= -0.02 or p20 <= -0.02)
-            )
-        else:
-            up = (m20 > m60 and c > m20 and p60 >= 0.03) or (
-                m20 > m60 and c > m20 and p20 >= 0.03
-            )
-            # Gated V-reversal (same gate as strict): washout or thrust, not mild chop.
-            if c > m20 and p20 >= 0.06 and (
-                m20 > m60 or p60 <= -0.08 or p60 >= 0.08
-            ):
-                up = True
-            down = (m20 < m60 and c < m20 and p60 <= -0.03) or (
-                m20 < m60 and c < m20 and p20 <= -0.03
-            )
-        # Directional stack wins over chop. No bare C vs MA20 fallback — that
-        # painted low-vol bounces as up/down (France/HK chop).
-        if up and not down:
-            lab = "up"
-        elif down and not up:
-            lab = "down"
-        elif chop:
-            lab = "range"
-        else:
-            lab = "range"
-        raw.append(lab)
-    return raw
+        # Gated V-reversal (same gate as strict): washout or thrust, not mild chop.
+        vrev = (close > m20) & (p20 >= 0.06) & ((m20 > m60) | (p60 <= -0.08) | (p60 >= 0.08))
+        up = up | vrev
+        down = ((m20 < m60) & (close < m20) & (p60 <= -0.03)) | (
+            (m20 < m60) & (close < m20) & (p20 <= -0.03)
+        )
+    # Directional stack wins over chop. Both-true stays range (the row loop's else).
+    labels = np.full(len(px), "range", dtype=object)
+    labels[up & ~down] = "up"
+    labels[down & ~up] = "down"
+    return [str(lab) for lab in labels.tolist()]
 
 
 def method_ma_stack_params(
@@ -870,6 +857,30 @@ def method_dual_ma_cross(px: pd.DataFrame) -> np.ndarray:
     return method_dual_ma_cross_params(px)
 
 
+def _adx_di_raw(px: pd.DataFrame, *, adx_thr: float, with_escape: bool) -> list[str]:
+    """Row-aligned ADX/DI labels. ``with_escape`` is the no-param ``method_adx_di`` gate."""
+    adx = _zero_na(_col_float(px, "adx14"))
+    pdi = _zero_na(_col_float(px, "plus_di"))
+    mdi = _zero_na(_col_float(px, "minus_di"))
+    labels = np.full(len(px), "range", dtype=object)
+    strong = adx >= float(adx_thr)
+    labels[strong & (pdi > mdi)] = "up"
+    labels[strong & ~(pdi > mdi) & (mdi > pdi)] = "down"
+    if with_escape:
+        close = _col_float(px, "$close")
+        m20 = _col_float(px, "MA20")
+        m60 = _col_float(px, "MA60")
+        p20 = _zero_na(_col_float(px, "prior20"))
+        p60 = _zero_na(_col_float(px, "prior60"))
+        weak = ~strong
+        finite_ma = np.isfinite(m20) & np.isfinite(m60)
+        up_escape = finite_ma & (m20 > m60) & (close >= m20) & ((p20 >= 0.02) | (p60 >= 0.03))
+        dn_escape = finite_ma & (m20 < m60) & (close <= m20) & ((p20 <= -0.02) | (p60 <= -0.03))
+        labels[weak & up_escape] = "up"
+        labels[weak & ~up_escape & dn_escape] = "down"
+    return [str(lab) for lab in labels.tolist()]
+
+
 def method_adx_di(px: pd.DataFrame) -> np.ndarray:
     """ADX trend filter + DI direction; MA+prior escape when ADX is weak.
 
@@ -877,42 +888,7 @@ def method_adx_di(px: pd.DataFrame) -> np.ndarray:
     price + MA stack were clearly trending. Escape the ADX<18 range gate when
     stack+prior confirm; smooth 3.
     """
-    raw = []
-    for _, r in px.iterrows():
-        adx = float(r["adx14"]) if pd.notna(r["adx14"]) else 0.0
-        pdi = float(r["plus_di"]) if pd.notna(r["plus_di"]) else 0.0
-        mdi = float(r["minus_di"]) if pd.notna(r["minus_di"]) else 0.0
-        c = float(r["$close"])
-        m20 = float(r["MA20"]) if pd.notna(r["MA20"]) else np.nan
-        m60 = float(r["MA60"]) if pd.notna(r["MA60"]) else np.nan
-        p20 = float(r["prior20"]) if pd.notna(r["prior20"]) else 0.0
-        p60 = float(r["prior60"]) if pd.notna(r["prior60"]) else 0.0
-        if adx < 18:
-            if (
-                np.isfinite(m20)
-                and np.isfinite(m60)
-                and m20 > m60
-                and c >= m20
-                and (p20 >= 0.02 or p60 >= 0.03)
-            ):
-                lab = "up"
-            elif (
-                np.isfinite(m20)
-                and np.isfinite(m60)
-                and m20 < m60
-                and c <= m20
-                and (p20 <= -0.02 or p60 <= -0.03)
-            ):
-                lab = "down"
-            else:
-                lab = "range"
-        elif pdi > mdi:
-            lab = "up"
-        elif mdi > pdi:
-            lab = "down"
-        else:
-            lab = "range"
-        raw.append(lab)
+    raw = _adx_di_raw(px, adx_thr=18, with_escape=True)
     above20 = (px["$close"] > px["MA20"]).fillna(False).to_numpy(bool)
     labs = apply_hysteresis(
         raw,
@@ -955,23 +931,22 @@ def method_hybrid_v1_params(
     smooth: int = 3,
 ) -> np.ndarray:
     """MA stack + ADX confirm with optional enter confirm / smooth."""
-    base = method_ma_stack_params(px, confirm=confirm, smooth=smooth)
-    out = []
-    for i, lab in enumerate(base):
-        adx = float(px.iloc[i]["adx14"]) if pd.notna(px.iloc[i]["adx14"]) else 0.0
-        p20 = float(px.iloc[i]["prior20"]) if pd.notna(px.iloc[i]["prior20"]) else 0.0
-        p60 = float(px.iloc[i]["prior60"]) if pd.notna(px.iloc[i]["prior60"]) else 0.0
-        c = float(px.iloc[i]["$close"])
-        m20 = float(px.iloc[i]["MA20"]) if pd.notna(px.iloc[i]["MA20"]) else np.nan
-        mom = abs(p60) >= 0.06 or abs(p20) >= 0.04
-        above = np.isfinite(m20) and c > m20
-        if lab in ("up", "down") and adx < 15 and not mom and not (
-            lab == "up" and above and p20 >= 0.02
-        ):
-            out.append("range")
-        else:
-            out.append(lab)
-    return np.asarray(out, dtype=object)
+    base = np.asarray(
+        method_ma_stack_params(px, confirm=confirm, smooth=smooth), dtype=object
+    )
+    adx = _zero_na(_col_float(px, "adx14"))
+    p20 = _zero_na(_col_float(px, "prior20"))
+    p60 = _zero_na(_col_float(px, "prior60"))
+    close = _col_float(px, "$close")
+    ma20 = _col_float(px, "MA20")
+    mom = (np.abs(p60) >= 0.06) | (np.abs(p20) >= 0.04)
+    above = np.isfinite(ma20) & (close > ma20)
+    trend = (base == "up") | (base == "down")
+    keep_up = (base == "up") & above & (p20 >= 0.02)
+    weaken = trend & (adx < 15.0) & ~mom & ~keep_up
+    out = base.copy()
+    out[weaken] = "range"
+    return out
 
 
 def method_hybrid_v1(px: pd.DataFrame) -> np.ndarray:
@@ -996,20 +971,7 @@ METHODS = {
 
 
 def method_adx_di_params(px: pd.DataFrame, *, adx_thr: float = 18, smooth: int = 5) -> np.ndarray:
-    raw = []
-    for _, r in px.iterrows():
-        adx = float(r["adx14"]) if pd.notna(r["adx14"]) else 0.0
-        pdi = float(r["plus_di"]) if pd.notna(r["plus_di"]) else 0.0
-        mdi = float(r["minus_di"]) if pd.notna(r["minus_di"]) else 0.0
-        if adx < adx_thr:
-            lab = "range"
-        elif pdi > mdi:
-            lab = "up"
-        elif mdi > pdi:
-            lab = "down"
-        else:
-            lab = "range"
-        raw.append(lab)
+    raw = _adx_di_raw(px, adx_thr=adx_thr, with_escape=False)
     above20 = (px["$close"] > px["MA20"]).fillna(False).to_numpy(bool)
     labs = apply_hysteresis(
         raw,

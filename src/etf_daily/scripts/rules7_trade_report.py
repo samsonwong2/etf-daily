@@ -146,7 +146,7 @@ def _watch_reason(row: pd.Series, demoted: str | None) -> str:
 def _pick_buy(group: pd.DataFrame) -> pd.Series:
     ranked = group.copy()
     ranked["_rep_rank"] = np.where(ranked["_is_rep"].astype(bool), 0, 1)
-    ranked["_dist_rank"] = ranked["_dist_lo9"].map(_num)
+    ranked["_dist_rank"] = ranked["_dist_lo9"].map(_num).abs()
     ranked = ranked.sort_values(["_rep_rank", "_dist_rank", "代码"], kind="mergesort")
     return ranked.iloc[0]
 

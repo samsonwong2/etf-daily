@@ -343,7 +343,7 @@ def _add_symmetric_rail_traces(
 
 
 def _trail_horizon_label(years: float) -> str:
-    """Human label for trail length (e.g. 0.5 → 6个月, 1/12 → 1个月)."""
+    """Human label for trail length (e.g. 0.5 → 6个月, 1/12 → 1个月, 5/252 → 5个交易日)."""
     y = float(years)
     if not np.isfinite(y) or y <= 0:
         return "?"
@@ -353,6 +353,9 @@ def _trail_horizon_label(years: float) -> str:
         return f"{int(round(months))}个月"
     if abs(y - round(y)) < 1e-6:
         return f"{int(round(y))}年"
+    bars = _trail_bar_count(y)
+    if 1 <= bars <= 15:
+        return f"{bars}个交易日"
     return f"{y:g}年"
 
 
@@ -833,6 +836,28 @@ def trend_state_summary(
         "last_break": st.get("last_break"),
         "days_above": st.get("days_above"),
     }
+
+
+TREND_NOTE_RE = re.compile(
+    r"<br><span style='font-size:12px;color:#06c'>趋势状态=.*?</span>", re.S
+)
+
+
+def trend_note_html(trend_snap: dict[str, object]) -> str:
+    """Title trend line (state recognition only). Shared by full and incremental pages."""
+    _dist_txt = f"{trend_snap['dist_pct']:+.1f}%"
+    if trend_snap["state"] == "up" and trend_snap.get("trend_since"):
+        _state_txt = f"趋势上涨（距MA20 {_dist_txt}，站上自{trend_snap['trend_since']}）"
+    elif trend_snap["state"] == "down" and trend_snap.get("last_break"):
+        _state_txt = f"趋势下跌（距MA20 {_dist_txt}，跌破自{trend_snap['last_break']}）"
+    else:
+        _state_txt = f"{trend_snap['state_zh']}（距MA20 {_dist_txt}）"
+    return (
+        f"<br><span style='font-size:12px;color:#06c'>"
+        f"趋势状态={_state_txt} · MA20={_fmt_px(trend_snap['ma20'])} · "
+        f"状态≠预测（20日前瞻跌破后统计偏中性，勿当买卖信号）"
+        f"</span>"
+    )
 
 
 def _load_kline_plotter_class():
@@ -2896,6 +2921,9 @@ def build_candle_volume_vol_figure(
                 ("#2ca02c", "#145a32", "#7b241c"),
                 # fig11 (1m): distinct dark slate path + rails.
                 ("#37474f", "#00695c", "#bf360c"),
+                # fig12 (5d) and fig13 (10d): keep off the fig8/fig9 hues.
+                ("#e65100", "#f9a825", "#4e342e"),
+                ("#283593", "#5c6bc0", "#ad1457"),
             ]
             for i, ey in enumerate(extra_trails):
                 row_i = (
@@ -3391,19 +3419,7 @@ def build_figure(
     title = f"{name}({code}) 分位切换与反转验证{provisional_note}"
 
     # Trend line in title: state recognition only, not direction prediction.
-    _dist_txt = f"{trend_snap['dist_pct']:+.1f}%"
-    if trend_snap["state"] == "up" and trend_snap.get("trend_since"):
-        _state_txt = f"趋势上涨（距MA20 {_dist_txt}，站上自{trend_snap['trend_since']}）"
-    elif trend_snap["state"] == "down" and trend_snap.get("last_break"):
-        _state_txt = f"趋势下跌（距MA20 {_dist_txt}，跌破自{trend_snap['last_break']}）"
-    else:
-        _state_txt = f"{trend_snap['state_zh']}（距MA20 {_dist_txt}）"
-    trend_note = (
-        f"<br><span style='font-size:12px;color:#06c'>"
-        f"趋势状态={_state_txt} · MA20={_fmt_px(trend_snap['ma20'])} · "
-        f"状态≠预测（20日前瞻跌破后统计偏中性，勿当买卖信号）"
-        f"</span>"
-    )
+    trend_note = trend_note_html(trend_snap)
 
     # kline_plotter_cls kept for backward-compatible signature / tests.
     _ = kline_plotter_cls

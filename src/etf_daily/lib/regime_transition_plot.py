@@ -102,9 +102,9 @@ def load_validation_csvs(
     for path in (oos_path, rev_path, evt_path):
         if not path.exists():
             raise FileNotFoundError(f"missing validation CSV: {path}")
-    oos = pd.read_csv(oos_path)
-    rev = pd.read_csv(rev_path)
-    evt = pd.read_csv(evt_path)
+    oos = pd.read_csv(oos_path, low_memory=False)
+    rev = pd.read_csv(rev_path, low_memory=False)
+    evt = pd.read_csv(evt_path, low_memory=False)
     _require_columns(oos, ("as_of", "code", "quantile_switch"), "signals_oos")
     _require_columns(rev, ("as_of", "code", "turn_kind"), "signals_with_reversal_labels")
     _require_columns(evt, ("as_of", "code"), "event_metrics_reversal")

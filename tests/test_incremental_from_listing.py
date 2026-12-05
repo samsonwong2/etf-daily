@@ -560,3 +560,111 @@ def test_patch_trail_path_hover_inserts_and_updates_ewma_percentile():
     assert "相对路径ewma分位=+P80.1" in updated
     assert updated.count("相对路径ewma分位=") == 1
     assert updated.find("相对路径因果分位=") < updated.find("相对路径ewma分位=")
+
+
+def test_patch_trail_path_hover_replaces_realized_cagr():
+    prev = (
+        "日期=2026-11-20<br>"
+        "公平路径(自有log趋势·2年 年化外推g≈7.0%, 诊断)=1.6704<br>"
+        "当日路径年化外推(2年)=7.04%<br>"
+        "当日实现年化(2年)=10.86%<br>"
+        "窗口累计=+20.0%<br>"
+        "相对路径因果分位=+P66.0<br>"
+        "沪深300红利 11/20 约 +6%"
+    )
+    kwargs = dict(
+        new_ts=pd.Timestamp("2026-11-23"),
+        path_new=1.6715,
+        close_new=1.749,
+        g_new=0.0708,
+        g_by={},
+        signed_pct=0.669,
+        ewma_pct=0.822,
+        asset_name="沪深300红利ETF建信",
+        realized_cagr=0.0876,
+    )
+    updated = _patch_trail_path_hover(prev, **kwargs)
+    assert "当日实现年化(2年)=8.76%" in updated
+    assert "10.86%" not in updated
+    assert updated.count("当日实现年化(2年)=") == 1
+    again = _patch_trail_path_hover(updated, **kwargs)
+    assert again.count("当日实现年化(2年)=") == 1
+    assert "当日实现年化(2年)=8.76%" in again
+    assert "10.86%" not in again
+    untouched = _patch_trail_path_hover(prev, **{**kwargs, "realized_cagr": float("nan")})
+    assert "当日实现年化(2年)=10.86%" in untouched
+
+
+def test_append_fair_path_bar_refreshes_realized_cagr():
+    from etf_daily.plots.plot_regime_transition_example import (
+        _fmt_vol,
+        trailing_realized_cagr_series,
+    )
+
+    rng = np.random.default_rng(2)
+    n = 160
+    idx = pd.bdate_range("2024-01-02", periods=n)
+    close = pd.Series(100 * np.exp(np.cumsum(rng.normal(0.0002, 0.01, n))), index=idx)
+    years = 0.5
+    realized = trailing_realized_cagr_series(close, trail_years=years)
+    xs = [d.strftime("%Y-%m-%d") for d in idx[:-1]]
+    stale = "日期=2024-01-02<br>当日路径年化外推(6个月)=1.0%<br>当日实现年化(6个月)=99.99%"
+    traces = [
+        {
+            "type": "candlestick",
+            "yaxis": "y12",
+            "name": "K线(净)",
+            "x": list(xs),
+            "open": close.iloc[:-1].tolist(),
+            "high": close.iloc[:-1].tolist(),
+            "low": close.iloc[:-1].tolist(),
+            "close": close.iloc[:-1].tolist(),
+        },
+        {
+            "type": "scatter",
+            "yaxis": "y12",
+            "name": "公平路径(自有log趋势·6个月 年化外推g≈1.0%｜实现CAGR≈99.9%, 诊断)",
+            "x": list(xs),
+            "y": close.iloc[:-1].tolist(),
+            "customdata": [stale] * (n - 1),
+        },
+    ]
+    last = pd.Series(
+        {"$open": close.iloc[-1], "$high": close.iloc[-1], "$low": close.iloc[-1], "$close": close.iloc[-1]}
+    )
+    append_fair_path_bar(
+        traces,
+        close=close,
+        ohlcv_last=last,
+        new_ts=idx[-1],
+        trails=[years],
+        asset_name="测试ETF",
+    )
+    hovers = traces[1]["customdata"]
+    assert len(hovers) == n
+    for i, value in enumerate(realized.to_numpy(dtype=float)):
+        text = hovers[i] if isinstance(hovers[i], str) else hovers[i][0]
+        if np.isfinite(value):
+            assert f"当日实现年化(6个月)={_fmt_vol(value)}" in text
+            assert "99.99%" not in text
+        else:
+            assert "99.99%" in text
+    assert f"实现CAGR≈{float(realized.iloc[-1]):.1%}" in traces[1]["name"]
+
+
+def test_refresh_title_state_updates_trend_note_and_end_date():
+    from etf_daily.lib.incremental_from_listing import _refresh_title_state
+
+    idx = pd.bdate_range("2026-09-01", periods=60)
+    close = pd.Series(np.r_[np.linspace(2.0, 2.2, 40), np.linspace(2.2, 1.9, 20)], index=idx)
+    stale = (
+        "X<br><span style='font-size:12px;color:#06c'>趋势状态=缠绕（距MA20 +0.2%）"
+        " · MA20=2.1306 · 状态≠预测</span><br>dual（2019-12-24→2026-10-28）<br>rest"
+    )
+    layout = {"title": {"text": stale}}
+    end = str(idx[-1].date())
+    assert _refresh_title_state(layout, close, end) is True
+    text = layout["title"]["text"]
+    assert "趋势下跌" in text and "+0.2%" not in text and "2.1306" not in text
+    assert f"（2019-12-24→{end}）" in text and text.endswith("<br>rest")
+    assert _refresh_title_state(layout, close, end) is False

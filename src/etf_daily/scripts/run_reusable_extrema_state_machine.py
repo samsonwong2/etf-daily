@@ -44,6 +44,7 @@ from etf_daily.lib.fair_path_band_signals import (  # noqa: E402
     build_quiet_discount_frame,
     find_regime_html,
     load_ohlcv_from_regime_html,
+    load_regime_ohlcv_cached,
 )
 from etf_daily.lib.plotly_html_autoscale import write_adaptive_html  # noqa: E402
 from etf_daily.lib.regime_transition_plot import (  # noqa: E402
@@ -119,6 +120,7 @@ def build_feature_frame_from_series(
     anchor_close: pd.Series,
     *,
     lookback: int,
+    panels: tuple[tuple[str, float, str], ...] | None = None,
 ) -> pd.DataFrame:
     """Feature frame from close series (no HTML). Same columns as ``build_feature_frame``."""
     vf_a = compute_volatility_regime_frame(anchor_close)
@@ -129,6 +131,7 @@ def build_feature_frame_from_series(
         ohlcv,
         rv20_anchor=pd.to_numeric(vf_a["rv20"], errors="coerce"),
         rv5_anchor=pd.to_numeric(vf_a["rv5"], errors="coerce"),
+        panels=panels,
     )
     vol = compute_volatility_regime_frame(close)
     vol["as_of"] = pd.to_datetime(vol["as_of"]).dt.normalize()
@@ -178,15 +181,23 @@ def build_feature_frame_from_series(
 
 
 def build_feature_frame(
-    html: Path, listing: Path, anchor_code: str, *, lookback: int
+    html: Path,
+    listing: Path,
+    anchor_code: str,
+    *,
+    lookback: int,
+    panels: tuple[tuple[str, float, str], ...] | None = None,
 ) -> tuple[pd.DataFrame, pd.DataFrame]:
-    close, ohlcv = load_ohlcv_from_regime_html(html)
     anchor_html = find_regime_html(listing, anchor_code)
     if anchor_html is None:
         raise FileNotFoundError(f"anchor {anchor_code} missing under {listing}")
-    close_a, _ = load_ohlcv_from_regime_html(anchor_html)
+    close_a, ohlcv_a = load_regime_ohlcv_cached(anchor_html)
+    if Path(html).expanduser().resolve() == Path(anchor_html).expanduser().resolve():
+        close, ohlcv = close_a.copy(), ohlcv_a.copy()
+    else:
+        close, ohlcv = load_ohlcv_from_regime_html(html)
     frame = build_feature_frame_from_series(
-        close, ohlcv, close_a, lookback=lookback
+        close, ohlcv, close_a, lookback=lookback, panels=panels
     )
     return frame, ohlcv
 

@@ -2,8 +2,9 @@
 
 Replaces ``2_filter/0.1run_all_fund_herc.py``. Runs the two core stages:
 
-1. ``select`` — produce ``cluster_mapping.csv`` / ``cluster_mapping_selected.csv``
-   (and the benchmark variant) via :mod:`pool_builder.selector`.
+1. ``select`` — produce ``cluster_mapping.csv`` and a dated
+   ``cluster_mapping_selected_YYYYMMDD.csv`` via :mod:`pool_builder.selector`.
+   The hand-maintained CSV is left alone unless ``--auto-selected-suffix -``.
 2. ``filter-txt`` — turn the selected CSV into the canonical instruments
    ``cluster_mapping_selected.txt`` via :mod:`pool_builder.filter_txt`.
 
@@ -16,11 +17,17 @@ from __future__ import annotations
 
 import argparse
 import shlex
+import shutil
 import subprocess
+from datetime import datetime
+from pathlib import Path
 
 from . import constants as C
 from .filter_txt import filter_all_txt
 from .selector import select_pool
+
+# Explicit values that write the hand-maintained CSV instead of a dated file.
+_OVERWRITE_HAND_SUFFIXES = {"", "-", "none"}
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -53,7 +60,8 @@ def build_parser() -> argparse.ArgumentParser:
         metavar="YYYYMMDD",
         help=(
             "Write machine-selected rows to cluster_mapping_selected_{suffix}.csv under "
-            f"{C.OUT_DIR} and do not overwrite {C.CSV_SELECTED_OUT}."
+            f"{C.OUT_DIR} and do not overwrite {C.CSV_SELECTED_OUT}. "
+            "Default: today's YYYYMMDD. Pass '-' to write the hand-maintained CSV directly."
         ),
     )
     parser.add_argument(
@@ -100,6 +108,33 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def resolve_auto_selected_suffix(raw: str | None, *, today: str) -> str | None:
+    """Return a dated suffix, or None to write the hand-maintained CSV.
+
+    ``raw is None`` means the flag was omitted, which defaults to ``today``.
+    ``-`` / ``none`` / empty write the hand-maintained file.
+    """
+    if raw is None:
+        return today
+    text = str(raw).strip()
+    if text.lower() in _OVERWRITE_HAND_SUFFIXES:
+        return None
+    return text
+
+
+def seed_hand_selected_if_missing(hand_path: Path, dated_path: Path) -> bool:
+    """Copy the dated pool onto the hand path when the hand file does not exist yet."""
+    if hand_path.is_file() or not dated_path.is_file():
+        return False
+    hand_path.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copyfile(dated_path, hand_path)
+    print(
+        f"[INFO] Seeded {hand_path} from {dated_path} "
+        "because the hand-maintained pool did not exist."
+    )
+    return True
+
+
 def _run_shell(command: str, stage_name: str) -> None:
     print(f"\n== {stage_name} ==")
     print(command)
@@ -111,13 +146,22 @@ def _run_shell(command: str, stage_name: str) -> None:
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
 
+    suffix = resolve_auto_selected_suffix(
+        args.auto_selected_suffix,
+        today=datetime.now().strftime("%Y%m%d"),
+    )
     if not args.skip_select:
         print("== select ==")
         select_pool(
             shared_config_path=args.shared_config,
             inception_cutoff=args.inception_cutoff,
-            auto_selected_suffix=args.auto_selected_suffix,
+            auto_selected_suffix=suffix,
         )
+        if suffix:
+            seed_hand_selected_if_missing(
+                Path(C.CSV_SELECTED_OUT),
+                Path(C.dated_selected_csv_path(suffix)),
+            )
 
     if not args.skip_filter_txt:
         print("\n== filter_txt ==")

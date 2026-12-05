@@ -66,6 +66,7 @@ def _resolve_current_cluster_drop_codes(
     linkage_method: str = "ward",
     precomputed_corr: pd.DataFrame | None = None,
     precomputed_overlap: pd.DataFrame | None = None,
+    force_keep_codes: list[str] | tuple[str, ...] | None = None,
 ) -> set[str]:
     """Resolve cluster-seed exclusions from the current run's own clustering universe.
 
@@ -125,6 +126,17 @@ def _resolve_current_cluster_drop_codes(
         preview = ", ".join(unresolved_seed_codes[:10])
         suffix = " ..." if len(unresolved_seed_codes) > 10 else ""
         print(f"[cluster_seed_excludes] unresolved seeds outside the current clustering universe: {preview}{suffix}")
+    if force_keep_codes and cluster_drop_codes:
+        normalized_keep = build_normalized_code_set(force_keep_codes)
+        conflicts = sorted(code for code in cluster_drop_codes if code_in_normalized_set(code, normalized_keep))
+        if conflicts:
+            preview = ", ".join(conflicts[:10])
+            suffix = " ..." if len(conflicts) > 10 else ""
+            print(
+                "[cluster_seed_excludes] warning: "
+                f"{len(conflicts)} ALWAYS_KEEP codes sit in a dropped cluster and will be removed: "
+                f"{preview}{suffix}"
+            )
     return cluster_drop_codes
 
 
@@ -271,6 +283,7 @@ def select_pool(
         C.ALWAYS_DROP_CLUSTER_CODES,
         precomputed_corr=precomputed_corr,
         precomputed_overlap=precomputed_overlap,
+        force_keep_codes=force_keep_codes,
     )
     if current_cluster_drop_codes:
         normalized_cluster_drops = build_normalized_code_set(current_cluster_drop_codes)

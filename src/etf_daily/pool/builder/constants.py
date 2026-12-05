@@ -27,9 +27,6 @@ def dated_selected_csv_path(suffix: str) -> str:
     return os.path.join(OUT_DIR, f"cluster_mapping_selected_{suffix.strip()}.csv")
 
 
-# Legacy benchmark exp paths (no longer written by select_pool).
-CSV_BENCHMARK_OUT = os.path.join(OUT_DIR, "cluster_mapping_exp.csv")
-CSV_SELECTED_BENCHMARK_OUT = os.path.join(OUT_DIR, "cluster_mapping_selected_exp.csv")
 METADATA_OUT = os.path.join(OUT_DIR, "cluster_mapping_selected_metadata.json")
 IMG_OUT = os.path.join(OUT_DIR, "dendrogram_selected_reps.png")
 SVG_OUT = os.path.join(OUT_DIR, "dendrogram_selected_reps.svg")
@@ -47,9 +44,7 @@ DEFAULT_CANONICAL_TXT = str(CLUSTER_MAPPING_SELECTED_TXT)
 DIST_T = float(os.environ.get("POOL_DIST_T", 0.40))  # 放宽从 0.33 → 0.40，避免把强相关产品切成多簇后在选中池里出现跨簇近克隆
 PER_CLUSTER = 1
 RULE = "multi_rep_equal_mainline"
-BENCHMARK_RULE = ""  # exp mapping export disabled
 PRODUCTION_MULTI_REP_MAINLINE_SCHEME = "equal"
-PRODUCTION_MULTI_REP_BENCHMARK_SCHEME = "exp"
 DEPRECATED_MULTI_REP_WEIGHT_SCHEMES = ("harmonic",)
 MULTI_REP_EXP_BASE = 0.65
 # A/B 实验支持：POOL_TARGET_COUNT 环境变量可覆盖。默认 200 (Plan B)；Fix#4 用 120。
@@ -81,7 +76,6 @@ ALWAYS_KEEP_CODES = [
     "SH588850",  # 科创机械ETF嘉实
     "SH515880",  # 通信ETF国泰
     "SH513310",  # 中韩半导体ETF华泰柏瑞
-    "SH588850",  # 科创机械ETF嘉实
     "SH589720",  # 科创创新药ETF国泰
     "SH517120",  # 创新药ETF华泰柏瑞
     "SH513050",  # 中概互联网ETF易方达
@@ -106,7 +100,6 @@ ALWAYS_KEEP_CODES = [
     "SZ159600",  # 科创债嘉实（固收；覆盖 EXCLUDE_TYPES）
     "SH511010",  # 5年期国债ETF（固收；覆盖 EXCLUDE_TYPES）
     "SH511260",  # 10年期国债ETF（固收；覆盖 EXCLUDE_TYPES）
-    "SZ159827",  # 农业ETF银华
     "SZ159698",  # 粮食ETF鹏华
     "SZ159980",  # 有色ETF大成
     "SH513100",  # 纳指ETF国泰
@@ -129,6 +122,16 @@ ALWAYS_KEEP_CODES = [
     "SH513350",	#标普油气ETF富国
     "SH515220",	#煤炭ETF国泰
     "SZ159647",	#中药ETF鹏华
+    "SH520600",  # 港股通汽车ETF广发
+    "SH516910",  # 物流ETF富国
+    "SH515030",  # 新能源车ETF华夏
+    "SZ159697",  # 石油ETF鹏华
+    "SZ159326",  # 电网设备ETF华夏
+    "SH512980",  # 传媒ETF广发
+    "SH560280",  # 工程机械ETF广发
+
+
+
 
 
 ]
@@ -168,7 +171,6 @@ ALWAYS_DROP_CODES = [
     "SH513750",  # 港股通非银ETF广发
     "SH588070",  # 科创成长ETF万家
     "SZ159203",  # 大盘成长ETF博时  单族剔除
-    "SH512980",  # 传媒ETF广发
     "SH512250",  # A50ETF招商
     "SH589010",  # 科创人工智能ETF华夏   单族剔除
     "SH515650",  # 消费50ETF富国
@@ -183,33 +185,27 @@ ALWAYS_DROP_CODES = [
     "SH510770",  # G60创新ETF申万菱信   单族剔除
     "SZ159202",  # 恒生互联网ETF万家    整个族剔除
     "SH512870",  # 杭州湾区ETF南华    整个族剔除
-    "SH515760",  # 浙江国资ETF华夏  单族剔除
-
-
-
-    '''
-    "SH510050",  # 华夏上证50ETF
-    "SH517900",  # 招商中证银行AH价格优选ETF
-    "SZ159851",  # 华宝中证金融科技主题ETF
-    "SZ159822",  # 银华工银南方东英标普中国新经济ETF(QDII)
-    "SZ159687",  # 南方基金南方东英富时亚太低碳精选ETF(QDII)
-    "SZ159623",  # 博时成渝经济圈ETF
-    "SZ159552",  # 招商中证2000增强策略ETF
-    "SH560810",  # 融通中证诚通央企ESGETF
-    "SH563830",  # 博时中证全指自由现金流ETF
-    "SZ159207",  # 广发中证智选高股息策略ETF
-    "SH510010",  # 交银上证180公司治理ETF
-    "SH515980",  # 华富中证人工智能产业ETF
-    "SZ159363",  # 华宝创业板人工智能ETF
-    "SZ159971",  # 富国创业板ETF
-    "SZ159393",  # 万家沪深300ETF
-    "SH517090",  # 国泰富时中国国企开放共赢ETF
-    "SH517550",  # 招商中证沪港深消费龙头ETF
-    "SZ159913",  # 交银深证300价值ETF
-    "SZ159970",  # 工银瑞信深证100ETF
-    "SH512250",  # 招商中证A50ETF
-    "SH510020",  # 博时上证超大盘ETF
-    '''
+    # "SH510050",  # 华夏上证50ETF
+    # "SH517900",  # 招商中证银行AH价格优选ETF
+    # "SZ159851",  # 华宝中证金融科技主题ETF
+    # "SZ159822",  # 银华工银南方东英标普中国新经济ETF(QDII)
+    # "SZ159687",  # 南方基金南方东英富时亚太低碳精选ETF(QDII)
+    # "SZ159623",  # 博时成渝经济圈ETF
+    # "SZ159552",  # 招商中证2000增强策略ETF
+    # "SH560810",  # 融通中证诚通央企ESGETF
+    # "SH563830",  # 博时中证全指自由现金流ETF
+    # "SZ159207",  # 广发中证智选高股息策略ETF
+    # "SH510010",  # 交银上证180公司治理ETF
+    # "SH515980",  # 华富中证人工智能产业ETF
+    # "SZ159363",  # 华宝创业板人工智能ETF
+    # "SZ159971",  # 富国创业板ETF
+    # "SZ159393",  # 万家沪深300ETF
+    # "SH517090",  # 国泰富时中国国企开放共赢ETF
+    # "SH517550",  # 招商中证沪港深消费龙头ETF
+    # "SZ159913",  # 交银深证300价值ETF
+    # "SZ159970",  # 工银瑞信深证100ETF
+    # "SH512250",  # 招商中证A50ETF
+    # "SH510020",  # 博时上证超大盘ETF
 ]
 
 # Put a seed code here to drop the whole cluster before clustering.
@@ -233,26 +229,10 @@ ALWAYS_DROP_CLUSTER_CODES = [
     "SZ159207",  # 高股息ETF广发	整个族剔除
     "SH563830",  # 全指现金流ETF博时	整个族剔除
     "SH512640",  # 金融地产ETF嘉实	整个族剔除
-
-
-
-
-
-
-
-
-
-
-
-
-
-  
-    '''
-    "SH512250",  # 招商中证A50ETF
-    "SH562000",  # 华宝中证A100ETF
-    "SH563500",  # 华宝中证A500ETF
-    "SH588790",  # 博时科创板人工智能ETF
-    '''
+    # "SH512250",  # 招商中证A50ETF
+    # "SH562000",  # 华宝中证A100ETF
+    # "SH563500",  # 华宝中证A500ETF
+    # "SH588790",  # 博时科创板人工智能ETF
 ]
 
 os.makedirs(OUT_DIR, exist_ok=True)

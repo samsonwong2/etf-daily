@@ -625,10 +625,12 @@ def style_hrp_no_heatmap(
     codependence: np.ndarray,
     names: list[str] | np.ndarray,
 ) -> None:
-    """Finer Distance ticks, plus a dashed line at the center pair's correlation.
+    """Finer Distance ticks, plus dashed reference lines on the Distance axis.
 
-    Pearson distance is ``sqrt(0.5 * (1 - rho))``. That height matches a dendrogram
-    bar only when the bar joins those two leaves directly.
+    Fixed guides sit at 0.2, 0.6, and 0.8. A fourth dashed line marks the center
+    pair: Pearson distance is ``sqrt(0.5 * (1 - rho))``. That height matches a
+    dendrogram bar only when the bar joins those two leaves directly. None of
+    the lines have a text label.
     """
     fig.update_yaxes(
         tickmode="linear",
@@ -648,6 +650,22 @@ def style_hrp_no_heatmap(
     tickvals = [] if raw_vals is None else [float(val) for val in raw_vals]
     if len(labels) < 2 or len(tickvals) != len(labels):
         return
+    x0 = min(tickvals)
+    x1 = max(tickvals)
+
+    def _add_guide(y: float) -> None:
+        fig.add_shape(
+            type="line",
+            x0=x0,
+            x1=x1,
+            y0=y,
+            y1=y,
+            line=dict(dash="dash", color="#b45309", width=1.5),
+            layer="above",
+        )
+
+    for guide_y in (0.2, 0.6, 0.8):
+        _add_guide(guide_y)
     left_i = len(labels) // 2 - 1
     right_i = len(labels) // 2
     name_to_idx = {str(name): i for i, name in enumerate(names)}
@@ -659,25 +677,7 @@ def style_hrp_no_heatmap(
     if not np.isfinite(rho):
         return
     height = float(np.sqrt(np.clip(0.5 * (1.0 - rho), 0.0, 1.0)))
-    fig.add_shape(
-        type="line",
-        x0=min(tickvals),
-        x1=max(tickvals),
-        y0=height,
-        y1=height,
-        line=dict(dash="dash", color="#b45309", width=1.5),
-        layer="above",
-    )
-    fig.add_annotation(
-        x=(tickvals[left_i] + tickvals[right_i]) / 2.0,
-        y=height,
-        text=f"{left_name} / {right_name}  ρ={rho:.2f}",
-        showarrow=False,
-        yshift=14,
-        bgcolor="white",
-        borderpad=2,
-        font=dict(size=12, color="#9a3412"),
-    )
+    _add_guide(height)
 
 
 def fit_hrp_dendrograms(

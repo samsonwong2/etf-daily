@@ -336,7 +336,7 @@ def attach_cluster_recommendations(
     for _, sub in clustered.groupby("_cluster", sort=True):
         sub = sub.copy()
         sub["_abs"] = sub["_ret20"].abs()
-        sub["_dlo"] = pd.to_numeric(sub.get("_dist_lo9"), errors="coerce")
+        sub["_dlo"] = np.abs(pd.to_numeric(sub.get("_dist_lo9"), errors="coerce"))
         sub = sub.sort_values(
             ["_is_rep", "_abs", "_dlo"], ascending=[False, False, True], kind="mergesort"
         )
@@ -353,9 +353,12 @@ def attach_cluster_recommendations(
 
 
 def build_frame(html: Path, listing: Path, anchor_code: str) -> pd.DataFrame:
+    from etf_daily.lib.fair_path_band_signals import RULES7_PANELS
     from etf_daily.scripts.backtest_fig9_touch import _load_sm, prepare_fig9_touch_frame
 
-    frame, _ = _load_sm().build_feature_frame(html, listing, anchor_code, lookback=10)
+    frame, _ = _load_sm().build_feature_frame(
+        html, listing, anchor_code, lookback=10, panels=RULES7_PANELS,
+    )
     return prepare_fig9_touch_frame(frame)
 
 
@@ -369,10 +372,11 @@ def watch_columns(code: str, frame: pd.DataFrame, *, applicable: bool) -> dict[s
     if not applicable or "fig9_path" not in frame.columns:
         return empty
     try:
-        from etf_daily.lib.fair_path_research import DEFAULT_MIN_BARS, residual_p95_envelope
+        from etf_daily.lib.fair_path_research import DEFAULT_MIN_BARS
+        from etf_daily.plots.plot_regime_transition_example import erp_path_symmetric_envelope
         from etf_daily.scripts.backtest_fig9_touch import prepare_fig9_touch_frame
 
-        _hi, lower, _delta = residual_p95_envelope(
+        _hi, lower, _delta = erp_path_symmetric_envelope(
             frame["fig9_path"], frame["px"], q=WATCH_Q, min_bars=int(DEFAULT_MIN_BARS),
         )
         alt = frame.copy()
@@ -382,7 +386,8 @@ def watch_columns(code: str, frame: pd.DataFrame, *, applicable: bool) -> dict[s
         low = float(lower.iloc[-1])
         px = float(frame["px"].iloc[-1])
         trades = signal_trades(frame["px"], res["buy"])
-    except Exception:  # noqa: BLE001
+    except Exception as exc:  # noqa: BLE001
+        print(f"[error] {code} P90: {type(exc).__name__}: {exc}", flush=True)
         return empty
     return {
         "_w_buy_raw": bool(res["buy"].iloc[-1]) if len(res["buy"]) else False,
@@ -488,7 +493,8 @@ def scan_one(html: Path, *, listing: Path, as_of: pd.Timestamp, anchor_code: str
                 code, frame, load_anchor_close(listing, anchor_code), open_positions,
                 applicable=applicable,
             )
-        except Exception:  # noqa: BLE001
+        except Exception as exc:  # noqa: BLE001
+            print(f"[error] {code} 情景: {type(exc).__name__}: {exc}", flush=True)
             row["_sc"] = None
     return row
 

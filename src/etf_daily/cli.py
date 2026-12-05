@@ -13,7 +13,7 @@ from pathlib import Path
 PROJECT_ROOT = next((p for p in Path(__file__).resolve().parents if (p / "pyproject.toml").is_file()), Path.cwd())
 COMMANDS = (
     "etl, pool, cluster-review, regime, adaptive, listing, hrp, triggers, b1235, "
-    "b1235-backtest, rules7, forward, forward-page, morning"
+    "b1235-backtest, rules7, forward, forward-page, morning, portfolio-backtest"
 )
 
 
@@ -389,6 +389,11 @@ def main(argv: list[str] | None = None) -> int:
         from etf_daily.morning import main as morning_main
 
         return morning_main(rest)
+    if command == "portfolio-backtest":
+        from etf_daily.scripts.portfolio_backtest import main as portfolio_backtest_main
+
+        result = portfolio_backtest_main(rest)
+        return int(result) if isinstance(result, int) else 0
     print(f"unknown command: {command}", file=sys.stderr)
     print(f"etf-daily commands: {COMMANDS}", file=sys.stderr)
     return 2

@@ -2,6 +2,7 @@
 # 每日生成 from_listing 自适应 HTML（上市日 → AS_OF）
 #
 # EOD 增量（默认：复用前一天 *_from_listing HTML，只补一根 K 线）:
+# 缺了不止一根时该代码整页重画（日志 reason=gap），不会逐根补。
 #   etf-daily listing --as-of 2026-09-04
 #   PY=~/etf-daily-output/python/envs/py312/bin/python ./scripts/daily_adaptive_from_listing.sh
 #   AS_OF=2026-09-04 JOBS=8 PY=... ./scripts/daily_adaptive_from_listing.sh
@@ -149,11 +150,15 @@ if [[ -n "${CONFIG_SOURCE_DIR}" ]]; then
   ARGS+=(--config-source-dir "${CONFIG_SOURCE_DIR}")
 fi
 _tc="$(echo "${TRAIN_CACHE_DIR}" | tr '[:upper:]' '[:lower:]')"
-if [[ -n "${TRAIN_CACHE_DIR}" && "${_tc}" != "off" && "${_tc}" != "none" && "${_tc}" != "0" ]]; then
+if [[ -z "${TRAIN_CACHE_DIR}" || "${_tc}" == "off" || "${_tc}" == "none" || "${_tc}" == "0" ]]; then
+  ARGS+=(--no-train-cache)
+else
   ARGS+=(--train-cache-dir "${TRAIN_CACHE_DIR}")
 fi
 _lc="$(echo "${LISTING_CACHE}" | tr '[:upper:]' '[:lower:]')"
-if [[ -n "${LISTING_CACHE}" && "${_lc}" != "off" && "${_lc}" != "none" && "${_lc}" != "0" ]]; then
+if [[ -z "${LISTING_CACHE}" || "${_lc}" == "off" || "${_lc}" == "none" || "${_lc}" == "0" ]]; then
+  ARGS+=(--no-listing-cache)
+else
   ARGS+=(--listing-cache "${LISTING_CACHE}")
 fi
 if [[ "${RETRAIN}" == "1" || "${RETRAIN}" == "true" || "${RETRAIN}" == "yes" ]]; then
@@ -177,7 +182,9 @@ if [[ "${INCREMENTAL_MODE}" == "html" && -n "${PREV_LISTING_DIR}" ]]; then
   ARGS+=(--incremental-from "${PREV_LISTING_DIR}")
 fi
 _fp_extra="$(echo "${FAIR_PATH_EXTRA_TRAIL_YEARS}" | tr '[:upper:]' '[:lower:]')"
-if [[ -n "${FAIR_PATH_EXTRA_TRAIL_YEARS}" && "${_fp_extra}" != "off" && "${_fp_extra}" != "none" && "${_fp_extra}" != "0" ]]; then
+if [[ -z "${FAIR_PATH_EXTRA_TRAIL_YEARS}" || "${_fp_extra}" == "off" || "${_fp_extra}" == "none" || "${_fp_extra}" == "0" ]]; then
+  ARGS+=(--fair-path-extra-trail-years off)
+else
   ARGS+=(--fair-path-extra-trail-years "${FAIR_PATH_EXTRA_TRAIL_YEARS}")
 fi
 
@@ -188,8 +195,10 @@ echo "[INFO] INCREMENTAL_MODE=${INCREMENTAL_MODE} PREV_LISTING_DIR=${PREV_LISTIN
 echo "[INFO] TRAIN_CACHE_DIR=${TRAIN_CACHE_DIR}"
 echo "[INFO] LISTING_CACHE=${LISTING_CACHE}"
 echo "[INFO] FIG12=${FIG12}"
-PYTHONPATH="${PROJECT_ROOT}/src" "${PY}" "${ARGS[@]}"
+listing_rc=0
+PYTHONPATH="${PROJECT_ROOT}/src" "${PY}" "${ARGS[@]}" || listing_rc=$?
 
+fig12_rc=0
 _fig12="$(echo "${FIG12}" | tr '[:upper:]' '[:lower:]')"
 if [[ "${_fig12}" != "0" && "${_fig12}" != "false" && "${_fig12}" != "off" && "${_fig12}" != "no" ]]; then
   FIG12_ARGS=(
@@ -203,6 +212,12 @@ if [[ "${_fig12}" != "0" && "${_fig12}" != "false" && "${_fig12}" != "off" && "$
     done
   fi
   echo "[INFO] fig12 post-process html-dir=${HTML_OUT_DIR} jobs=${JOBS}"
-  PYTHONPATH="${PROJECT_ROOT}/src" "${PY}" "${FIG12_ARGS[@]}"
+  PYTHONPATH="${PROJECT_ROOT}/src" "${PY}" "${FIG12_ARGS[@]}" || fig12_rc=$?
 fi
 echo "[OK] 输出目录: ${HTML_OUT_DIR}"
+if [[ "${listing_rc}" -ne 0 ]]; then
+  exit "${listing_rc}"
+fi
+if [[ "${fig12_rc}" -ne 0 ]]; then
+  exit "${fig12_rc}"
+fi

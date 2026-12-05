@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import argparse
 import math
+import re
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Iterable, Sequence
@@ -39,6 +40,11 @@ SNAPSHOT_OPTIONAL_COLUMNS = (
 SNAPSHOT_SOURCE = "akshare_sina_spot"
 # Halted names (停牌): Sina prints 最新价/OHLC/volume as 0 and keeps 昨收.
 SNAPSHOT_HALT_SOURCE = "akshare_sina_spot_halt"
+# ETF category list (etf_hq_fund) omits some listed funds. Symbol quotes still have a bar.
+SNAPSHOT_QUOTE_SOURCE = "sina_hq_spot"
+SNAPSHOT_QUOTE_HALT_SOURCE = "sina_hq_spot_halt"
+_SINA_HQ_URL = "https://hq.sinajs.cn/list="
+_SINA_HQ_LINE = re.compile(r'hq_str_([a-z]{2}\d+)="([^"]*)"')
 
 
 class LiveSnapshotError(ValueError):
@@ -75,6 +81,99 @@ def _pick_col(frame: pd.DataFrame, candidates: Sequence[str]) -> str | None:
     return None
 
 
+def _sina_hq_symbol(code: str) -> str | None:
+    text = normalize_code(code)
+    digits = text[2:]
+    if text.startswith(("SH", "SZ")) and digits.isdigit() and len(digits) == 6:
+        return text[:2].lower() + digits
+    return None
+
+
+def _download_sina_hq(codes: Sequence[str]) -> str:
+    symbols = [sym for code in codes if (sym := _sina_hq_symbol(code))]
+    if not symbols:
+        return ""
+    try:
+        import requests
+    except ImportError as exc:  # pragma: no cover - env dependent
+        raise LiveSnapshotError("requests not installed") from exc
+    headers = {"Referer": "https://finance.sina.com.cn"}
+    chunks: list[str] = []
+    for start in range(0, len(symbols), 40):
+        batch = symbols[start : start + 40]
+        response = requests.get(
+            _SINA_HQ_URL + ",".join(batch),
+            headers=headers,
+            timeout=15,
+        )
+        response.raise_for_status()
+        response.encoding = "gbk"
+        chunks.append(response.text)
+    return "\n".join(chunks)
+
+
+def _quote_pct_chg(last: float | None, prev: float | None) -> float | None:
+    if last is None or prev is None or prev <= 0 or last <= 0:
+        return None
+    return (last / prev - 1.0) * 100.0
+
+
+def _sina_hq_supplement(
+    text: str,
+    *,
+    as_of: str,
+    codes: Iterable[str],
+) -> pd.DataFrame:
+    """Turn Sina ``hq.sinajs.cn`` payload into spot rows for ``codes``.
+
+    Quotes whose embedded date is not ``as_of`` are dropped so yesterday's
+    print is not stamped as today's bar. ``成交额`` is field 9, matching the
+    category feed (the snapshot ``volume`` column stores turnover).
+    """
+    wanted = {normalize_code(c) for c in codes if normalize_code(c)}
+    as_of_s = pd.Timestamp(as_of).normalize().strftime("%Y-%m-%d")
+    columns = ["代码", "最新价", "今开", "最高", "最低", "成交额", "昨收", "涨跌幅"]
+    rows: list[dict[str, Any]] = []
+    stale: list[str] = []
+    for match in _SINA_HQ_LINE.finditer(text or ""):
+        code = _normalize_spot_code(match.group(1))
+        if code not in wanted:
+            continue
+        body = match.group(2).strip()
+        if not body:
+            continue
+        fields = body.split(",")
+        if len(fields) < 10:
+            continue
+        dates = [item for item in fields if len(item) == 10 and item[4:5] == "-" and item[7:8] == "-"]
+        if dates and dates[-1] != as_of_s:
+            stale.append(code)
+            continue
+        prev = _finite_positive(fields[2])
+        last = _finite_positive(fields[3])
+        pct = _quote_pct_chg(last, prev)
+        rows.append(
+            {
+                "代码": match.group(1),
+                "最新价": fields[3],
+                "今开": fields[1],
+                "最高": fields[4],
+                "最低": fields[5],
+                "成交额": fields[9],
+                "昨收": fields[2],
+                "涨跌幅": pct if pct is not None else float("nan"),
+            }
+        )
+    if stale:
+        print(
+            f"[WARN] Sina hq skipped {len(set(stale))} stale quote(s) "
+            f"(date != {as_of_s}): {sorted(set(stale))}"
+        )
+    if not rows:
+        return pd.DataFrame(columns=columns)
+    return pd.DataFrame(rows, columns=columns)
+
+
 @dataclass(frozen=True)
 class SnapshotApplyStats:
     as_of: str
@@ -91,16 +190,23 @@ def fetch_akshare_etf_spot_ohlcv(
     as_of: str,
     captured_at: str | None = None,
     spot_df: pd.DataFrame | None = None,
+    quote_payload: str | None = None,
 ) -> pd.DataFrame:
     """Fetch (or parse) AkShare Sina ETF spot rows for ``codes`` on ``as_of``.
 
     A halted quote (最新价/OHLC/volume all non-positive, 昨收 still positive)
     is kept as a flat bar at 昨收 with source ``akshare_sina_spot_halt``.
+
+    The Sina ETF category list does not include every listed fund. On a live
+    fetch, codes absent from that list are filled from ``hq.sinajs.cn`` symbol
+    quotes. Pass ``quote_payload`` to supply that text without a network call.
+    An injected ``spot_df`` is not supplemented unless ``quote_payload`` is set.
     """
     wanted = sorted({normalize_code(c) for c in codes if normalize_code(c)})
     if not wanted:
         raise LiveSnapshotError("no codes requested for live snapshot")
 
+    fetched_live = spot_df is None
     if spot_df is None:
         try:
             import akshare as ak
@@ -118,6 +224,26 @@ def fetch_akshare_etf_spot_ohlcv(
     missing = [c for c in required if c not in spot_df.columns]
     if missing:
         raise LiveSnapshotError(f"AkShare spot missing columns: {missing}")
+
+    category_codes = {c for c in spot_df["代码"].map(_normalize_spot_code) if c}
+    missing_from_category = [c for c in wanted if c not in category_codes]
+    if missing_from_category and (fetched_live or quote_payload is not None):
+        if quote_payload is None:
+            try:
+                quote_payload = _download_sina_hq(missing_from_category)
+            except Exception as exc:  # pragma: no cover - network dependent
+                print(
+                    f"[WARN] Sina hq fallback failed for {len(missing_from_category)} "
+                    f"code(s): {exc}"
+                )
+                quote_payload = ""
+        extra = _sina_hq_supplement(
+            quote_payload or "",
+            as_of=as_of,
+            codes=missing_from_category,
+        )
+        if not extra.empty:
+            spot_df = pd.concat([spot_df, extra], ignore_index=True)
 
     open_col = _pick_col(spot_df, ("开盘价", "今开"))
     high_col = _pick_col(spot_df, ("最高价", "最高"))
@@ -149,7 +275,8 @@ def fetch_akshare_etf_spot_ohlcv(
             pct_raw = pd.to_numeric(row[pct_col], errors="coerce")
             if pd.notna(pct_raw) and math.isfinite(float(pct_raw)):
                 pct_chg = float(pct_raw)
-        source = SNAPSHOT_SOURCE
+        from_quote = code not in category_codes
+        source = SNAPSHOT_QUOTE_SOURCE if from_quote else SNAPSHOT_SOURCE
         # 停牌: 最新价/OHLC/成交都是 0，昨收仍在。用昨收平盘，避免 strict coverage 缺码。
         # 有今开或成交却没有最新价时不补，避免把残缺行情写成假价格。
         vol_empty = pd.isna(vol) or float(vol) == 0.0
@@ -158,7 +285,7 @@ def fetch_akshare_etf_spot_ohlcv(
             open_px = high_px = low_px = pre_close
             pct_chg = 0.0
             vol = 0.0
-            source = SNAPSHOT_HALT_SOURCE
+            source = SNAPSHOT_QUOTE_HALT_SOURCE if from_quote else SNAPSHOT_HALT_SOURCE
             halted.append(code)
         if close is None:
             continue
@@ -189,6 +316,16 @@ def fetch_akshare_etf_spot_ohlcv(
         print(
             f"[WARN] live snapshot carried {len(halted)} halted code(s) at 昨收 "
             f"(no trade yet): {sorted(halted)}"
+        )
+    filled = sorted(
+        code
+        for code, row in by_code.items()
+        if str(row["source"]).startswith("sina_hq_spot")
+    )
+    if filled:
+        print(
+            f"[INFO] live snapshot filled {len(filled)} code(s) from Sina symbol quotes "
+            f"(absent from ETF category): {filled}"
         )
 
     if not by_code:

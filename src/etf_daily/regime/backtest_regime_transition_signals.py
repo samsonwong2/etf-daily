@@ -9,6 +9,7 @@ import argparse
 import hashlib
 import json
 import math
+import os
 import pickle
 import sys
 from concurrent.futures import ProcessPoolExecutor, as_completed
@@ -64,6 +65,7 @@ from etf_daily.paths import CLUSTER_MAPPING_SELECTED_TXT, FUND_LIST_CSV, QLIB_PR
 from etf_daily.data.fund_names import load_fund_name_map
 
 CACHE_SCHEMA = "regime_frozen_hmm_v3"
+_EMPTY_SIGNAL_COLUMNS = ("as_of", "month", "code", "label_trend_up")
 FEATURE_COLS = [
     "p_into_reversal_adj",
     "p_into_reversal_hmm",
@@ -139,12 +141,50 @@ def _load_cached_model(path: Path) -> FrozenRegimeTransitionModel | None:
         return None
 
 
+def _atomic_tmp(path: Path) -> Path:
+    """Pid-scoped temp name so EOD and intraday can write the same cache key."""
+    return path.with_name(f".{path.name}.{os.getpid()}.tmp")
+
+
+def _write_text_atomic(path: Path, text: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = _atomic_tmp(path)
+    tmp.write_text(text, encoding="utf-8")
+    tmp.replace(path)
+
+
+def _write_frame_atomic(path: Path, frame: pd.DataFrame) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = _atomic_tmp(path)
+    frame.to_csv(tmp, index=False, encoding="utf-8-sig")
+    tmp.replace(path)
+
+
+def _read_signal_frame(path: Path) -> pd.DataFrame | None:
+    """Load a signal CSV. Empty or headerless files are missing, not fatal."""
+    try:
+        frame = pd.read_csv(path)
+    except pd.errors.EmptyDataError:
+        print(f"[WARN] empty signal file, will recompute: {path}")
+        return None
+    except OSError as exc:
+        print(f"[WARN] failed to read {path}: {exc}")
+        return None
+    if frame.empty or "as_of" not in frame.columns:
+        return None
+    return frame
+
+
 def _save_cached_model(path: Path, model: FrozenRegimeTransitionModel) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(".tmp")
-    with tmp.open("wb") as fh:
-        pickle.dump(model, fh, protocol=pickle.HIGHEST_PROTOCOL)
-    tmp.replace(path)
+    tmp = _atomic_tmp(path)
+    try:
+        with tmp.open("wb") as fh:
+            pickle.dump(model, fh, protocol=pickle.HIGHEST_PROTOCOL)
+        tmp.replace(path)
+    finally:
+        if tmp.exists():
+            tmp.unlink()
 
 
 def _fit_one_symbol(
@@ -853,8 +893,13 @@ def evaluate_go_no_go(
             "p_trend_cal": anchor.iloc[0].get("p_trend_cal"),
         }
     else:
-        check_anchor = False
-        out["checks"]["anchor"] = {"pass": False, "reason": "anchor_row_missing"}
+        # The anchor row is a historical case, not part of the daily universe.
+        # Missing it is N/A: it must not keep go/no-go false forever.
+        out["checks"]["anchor"] = {
+            "pass": None,
+            "applicable": False,
+            "reason": "anchor_row_missing",
+        }
 
     # 5) threshold: CONFIRM optional
     if confirm_suppressed:
@@ -868,13 +913,308 @@ def evaluate_go_no_go(
         check_thr = len(confirm) >= 10
         out["checks"]["threshold"] = {"pass": check_thr, "n_confirm": int(len(confirm))}
 
-    out["pass"] = bool(
-        check_qsw and check_precision and check_cal and check_fp and check_anchor and check_thr
+    out["pass"] = not any(
+        isinstance(payload, dict) and payload.get("pass") is False
+        for payload in out["checks"].values()
     )
     out["n_observe"] = int((signals["signal_level"] == "OBSERVE").sum())
     out["n_confirm"] = int((signals["signal_level"] == "CONFIRM").sum())
     out["mvp_mode"] = "quantile_switch_observe"
     return out
+
+
+def _codes_with_empty_labels(shard_dir: Path, have: set[str]) -> list[str]:
+    """Codes that still have an empty trend label and are absent from ``have``."""
+    found: set[str] = set()
+    for path in sorted(shard_dir.glob("????-??.signals.csv")):
+        try:
+            frame = pd.read_csv(path, usecols=lambda col: col in {"code", "label_trend_up"})
+        except (pd.errors.EmptyDataError, ValueError, OSError):
+            continue
+        if frame.empty or "code" not in frame.columns or "label_trend_up" not in frame.columns:
+            continue
+        missing = frame["label_trend_up"].isna()
+        if not bool(missing.any()):
+            continue
+        found.update(frame.loc[missing, "code"].astype(str))
+    return sorted(code for code in found if code not in have)
+
+
+def _panel_with_departed_codes(panel: pd.DataFrame, shard_dir: Path | None) -> pd.DataFrame:
+    """Add closes for names that left the cluster universe but still owe a label."""
+    if shard_dir is None or panel.empty:
+        return panel
+    extra_codes = _codes_with_empty_labels(shard_dir, {str(col) for col in panel.columns})
+    if not extra_codes:
+        return panel
+    try:
+        extra = load_qlib_close(
+            str(QLIB_PROVIDER_URI),
+            extra_codes,
+            pd.Timestamp(panel.index.min()).strftime("%Y-%m-%d"),
+            pd.Timestamp(panel.index.max()).strftime("%Y-%m-%d"),
+        )
+    except Exception as exc:  # noqa: BLE001
+        print(f"[WARN] could not load departed codes for label backfill: {exc}")
+        return panel
+    keep_extra = [col for col in extra.columns if col not in panel.columns]
+    if not keep_extra:
+        return panel
+    print(f"[INFO] loaded {len(keep_extra)} departed codes for label backfill")
+    return panel.join(extra[keep_extra], how="left")
+
+
+def backfill_labels(
+    frame: pd.DataFrame,
+    panel: pd.DataFrame,
+    *,
+    horizon: int,
+    kappa_ret: float,
+    kappa_eff: float,
+    kappa_mae: float,
+) -> tuple[pd.DataFrame, int]:
+    """Fill trend labels that were empty only because the horizon had not arrived.
+
+    Rows that already have a label are left untouched. Returns (frame, n_filled).
+    """
+    if (
+        frame is None
+        or frame.empty
+        or horizon <= 0
+        or "label_trend_up" not in frame.columns
+        or "as_of" not in frame.columns
+        or "code" not in frame.columns
+    ):
+        return frame, 0
+    missing_idx = frame.index[frame["label_trend_up"].isna()]
+    if len(missing_idx) == 0:
+        return frame, 0
+    column = frame["label_trend_up"].copy()
+    codes = frame["code"].astype(str)
+    dates = pd.to_datetime(frame["as_of"], errors="coerce")
+    cache: dict[str, pd.Series] = {}
+    filled = 0
+    for idx in missing_idx:
+        code = codes.at[idx]
+        series = cache.get(code)
+        if series is None:
+            if code not in panel.columns:
+                series = pd.Series(dtype=float)
+            else:
+                series = pd.to_numeric(panel[code], errors="coerce").dropna()
+            cache[code] = series
+        if series.empty or pd.isna(dates.at[idx]):
+            continue
+        label = compute_trend_up_label(
+            series,
+            pd.Timestamp(dates.at[idx]),
+            horizon=horizon,
+            kappa_ret=kappa_ret,
+            kappa_eff=kappa_eff,
+            kappa_mae=kappa_mae,
+        )
+        if label is None:
+            continue
+        column.at[idx] = bool(label)
+        filled += 1
+    if filled == 0:
+        return frame, 0
+    out = frame.copy()
+    out["label_trend_up"] = column
+    return out, filled
+
+
+def plan_month_resume(
+    frame: pd.DataFrame | None,
+    days: pd.DatetimeIndex,
+) -> tuple[str, pd.DatetimeIndex]:
+    """Decide whether a month shard is reusable.
+
+    A ``.done`` marker is not enough: the shard must reach the last requested
+    trading day. Otherwise the missing tail (often the month-end session) is
+    appended. Returns ``('reuse'|'append'|'full', days_to_score)``.
+    """
+    if frame is None or frame.empty or "as_of" not in frame.columns or len(days) == 0:
+        return "full", days
+    last = pd.to_datetime(frame["as_of"], errors="coerce").max()
+    if pd.isna(last):
+        return "full", days
+    if last >= days.max():
+        return "reuse", days[:0]
+    return "append", days[days > last]
+
+
+def _saved_universe_codes(output_dir: Path) -> set[str] | None:
+    path = Path(output_dir) / "universe_audit.json"
+    if not path.is_file():
+        return None
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return None
+    raw = payload.get("codes") if isinstance(payload, dict) else None
+    if not isinstance(raw, list):
+        return None
+    return {str(code) for code in raw}
+
+
+def _calendar_index(provider_uri: str | Path) -> pd.DatetimeIndex | None:
+    path = Path(provider_uri).expanduser() / "calendars" / "day.txt"
+    if not path.is_file():
+        return None
+    raw = [line.strip()[:10] for line in path.read_text(encoding="utf-8").splitlines() if line.strip()]
+    if not raw:
+        return None
+    days = pd.to_datetime(raw, errors="coerce")
+    days = pd.DatetimeIndex(days).dropna().sort_values()
+    if days.empty:
+        return None
+    return days
+
+
+def calendar_covered_through(provider_uri: str | Path, eval_end: str) -> str:
+    """Latest qlib calendar day on or before ``eval_end``. Falls back to ``eval_end``."""
+    end = pd.Timestamp(eval_end)
+    if pd.isna(end):
+        return eval_end
+    calendar = _calendar_index(provider_uri)
+    if calendar is None:
+        return eval_end
+    prior = calendar[calendar <= end]
+    if prior.empty:
+        return eval_end
+    return pd.Timestamp(prior[-1]).strftime("%Y-%m-%d")
+
+
+def _month_last_on_or_before(
+    calendar: pd.DatetimeIndex,
+    month: str,
+    covered: pd.Timestamp,
+) -> pd.Timestamp | None:
+    year, mon = (int(part) for part in month.split("-"))
+    start = pd.Timestamp(year=year, month=mon, day=1)
+    if mon == 12:
+        end = pd.Timestamp(year=year + 1, month=1, day=1)
+    else:
+        end = pd.Timestamp(year=year, month=mon + 1, day=1)
+    days = calendar[(calendar >= start) & (calendar < end) & (calendar <= covered)]
+    if len(days) == 0:
+        return None
+    return pd.Timestamp(days[-1])
+
+
+def _labels_waiting(
+    frame: pd.DataFrame,
+    calendar: pd.DatetimeIndex,
+    covered: pd.Timestamp,
+    horizon: int,
+    codes: set[str] | None = None,
+) -> bool:
+    """True when some empty label now has ``horizon`` trading days on the calendar.
+
+    Codes outside ``codes`` are ignored. This command only loads the current
+    cluster universe, so a name that has left the pool cannot be backfilled
+    and must not keep the daily run from skipping.
+    """
+    if horizon <= 0 or frame.empty or "label_trend_up" not in frame.columns:
+        return False
+    missing = frame["label_trend_up"].isna()
+    if codes is not None and "code" in frame.columns:
+        missing = missing & frame["code"].astype(str).isin(codes)
+    if not bool(missing.any()):
+        return False
+    as_of = pd.to_datetime(frame.loc[missing, "as_of"], errors="coerce").dropna()
+    if as_of.empty:
+        return False
+    covered_pos = int(calendar.searchsorted(pd.Timestamp(covered), side="right")) - 1
+    if covered_pos < horizon:
+        return False
+    positions = np.asarray(calendar.searchsorted(pd.DatetimeIndex(as_of), side="left"), dtype=int)
+    as_of_ns = np.asarray(pd.DatetimeIndex(as_of), dtype="datetime64[ns]").view(np.int64)
+    in_range = positions < len(calendar)
+    positions = positions[in_range]
+    as_of_ns = as_of_ns[in_range]
+    if positions.size == 0:
+        return False
+    calendar_ns = np.asarray(calendar, dtype="datetime64[ns]").view(np.int64)
+    exact = calendar_ns[positions] == as_of_ns
+    positions = positions[exact]
+    if positions.size == 0:
+        return False
+    return bool(np.any(positions + int(horizon) <= covered_pos))
+
+
+def _shards_need_repair(
+    shard_dir: Path,
+    calendar: pd.DatetimeIndex,
+    covered: pd.Timestamp,
+    horizon: int,
+    codes: set[str] | None = None,
+) -> bool:
+    """True when a saved month stops short of its last day or still owes labels."""
+    if not shard_dir.is_dir():
+        return True
+    files = sorted(shard_dir.glob("????-??.signals.csv"))
+    if not files:
+        return True
+    year, month = (int(part) for part in files[0].name[:7].split("-"))
+    end_key = (covered.year, covered.month)
+    while (year, month) <= end_key:
+        key = f"{year:04d}-{month:02d}"
+        expected = _month_last_on_or_before(calendar, key, covered)
+        if expected is not None:
+            path = shard_dir / f"{key}.signals.csv"
+            try:
+                frame = pd.read_csv(
+                    path,
+                    usecols=lambda col: col in {"as_of", "code", "label_trend_up"},
+                )
+            except (pd.errors.EmptyDataError, ValueError, OSError):
+                return True
+            if frame.empty or "as_of" not in frame.columns:
+                return True
+            last = pd.to_datetime(frame["as_of"], errors="coerce").max()
+            if pd.isna(last) or pd.Timestamp(last) < expected:
+                return True
+            if _labels_waiting(frame, calendar, covered, horizon, codes):
+                return True
+        month += 1
+        if month == 13:
+            month = 1
+            year += 1
+    return False
+
+
+def regime_outputs_current(
+    output_dir: Path | str,
+    eval_end: str,
+    *,
+    provider_uri: str | Path,
+    codes: list[str],
+    horizon: int,
+) -> bool:
+    """True when this as-of cannot change signals, labels, or the universe."""
+    output_dir = Path(output_dir)
+    covered = calendar_covered_through(provider_uri, eval_end)
+    if not day_already_scored(
+        output_dir / "shards" / f"{month_key(pd.Timestamp(covered))}.signals.csv",
+        output_dir / "signals_oos.csv",
+        covered,
+    ):
+        return False
+    saved = _saved_universe_codes(output_dir)
+    if saved is None or saved != {str(code) for code in codes}:
+        return False
+    calendar = _calendar_index(provider_uri)
+    if calendar is None:
+        return True
+    return not _shards_need_repair(
+        output_dir / "shards",
+        calendar,
+        pd.Timestamp(covered),
+        horizon,
+        {str(code) for code in codes},
+    )
 
 
 def run_regime_transition_validation(
@@ -945,11 +1285,21 @@ def run_regime_transition_validation(
         }
     )
 
+    saved_codes = _saved_universe_codes(output_dir) if output_dir is not None else None
+    rebuild_month: str | None = None
+    if saved_codes is not None and saved_codes != set(codes):
+        rebuild_month = month_key(end_ts)
+        print(
+            f"[WARN] cluster universe changed ({len(saved_codes)} -> {len(set(codes))}); "
+            f"rebuilding {rebuild_month}"
+        )
+
     if output_dir is not None:
         output_dir = Path(output_dir)
         shard_dir = output_dir / "shards"
         shard_dir.mkdir(parents=True, exist_ok=True)
-        (output_dir / "universe_audit.json").write_text(
+        _write_text_atomic(
+            output_dir / "universe_audit.json",
             json.dumps(
                 {
                     "mode": audit.mode,
@@ -961,10 +1311,10 @@ def run_regime_transition_validation(
                 ensure_ascii=False,
                 indent=2,
             ),
-            encoding="utf-8",
         )
     else:
         shard_dir = None
+    panel = _panel_with_departed_codes(panel, shard_dir)
 
     if cache_dir is not None:
         cache_dir = Path(cache_dir)
@@ -985,49 +1335,38 @@ def run_regime_transition_validation(
 
         shard_path = shard_dir / f"{month}.signals.csv" if shard_dir else None
         done_marker = shard_dir / f"{month}.done" if shard_dir else None
-        if (
-            resume
-            and shard_path is not None
-            and done_marker is not None
-            and shard_path.exists()
-            and done_marker.exists()
-        ):
-            frame = pd.read_csv(shard_path)
-            all_month_frames.append(frame)
+        loaded: pd.DataFrame | None = None
+        if rebuild_month == month:
+            action, score_days = "full", days
+        else:
+            if resume and shard_path is not None and shard_path.is_file():
+                loaded = _read_signal_frame(shard_path)
+            action, score_days = plan_month_resume(loaded if resume else None, days)
+
+        if action == "reuse" and loaded is not None:
+            loaded, n_filled = backfill_labels(
+                loaded,
+                panel,
+                horizon=horizon,
+                kappa_ret=kappa_ret,
+                kappa_eff=kappa_eff,
+                kappa_mae=kappa_mae,
+            )
+            if shard_path is not None and n_filled:
+                _write_frame_atomic(shard_path, loaded)
+                print(f"[INFO] month={month} backfilled label_trend_up rows={n_filled}")
+            if done_marker is not None and not done_marker.exists():
+                done_marker.write_text("ok\n", encoding="utf-8")
+            all_month_frames.append(loaded)
             continue
 
-        # Day-level resume: keep prior days in shard, only score as_of > last kept day.
-        existing_frame: pd.DataFrame | None = None
-        score_days = days
-        if (
-            resume
-            and shard_path is not None
-            and shard_path.exists()
-            and (done_marker is None or not done_marker.exists())
-        ):
-            try:
-                existing_frame = pd.read_csv(shard_path)
-            except Exception as exc:  # noqa: BLE001
-                print(f"[WARN] month={month} failed to read shard for day-resume: {exc}")
-                existing_frame = None
-            if (
-                existing_frame is not None
-                and not existing_frame.empty
-                and "as_of" in existing_frame.columns
-            ):
-                last = pd.to_datetime(existing_frame["as_of"]).max()
-                score_days = days[days > last]
-                print(
-                    f"[INFO] month={month} day-resume after {last.date()} "
-                    f"new_days={len(score_days)} kept_rows={len(existing_frame)}"
-                )
-                if score_days.empty:
-                    if done_marker is not None:
-                        done_marker.write_text("ok\n", encoding="utf-8")
-                    all_month_frames.append(existing_frame)
-                    continue
-            else:
-                existing_frame = None
+        existing_frame = loaded if action == "append" else None
+        if action == "append" and existing_frame is not None:
+            last = pd.to_datetime(existing_frame["as_of"], errors="coerce").max()
+            print(
+                f"[INFO] month={month} day-resume after {pd.Timestamp(last).date()} "
+                f"new_days={len(score_days)} kept_rows={len(existing_frame)}"
+            )
 
         # eligible codes on first day of month (re-check each day inside loop)
         models: dict[str, FrozenRegimeTransitionModel] = {}
@@ -1141,6 +1480,13 @@ def run_regime_transition_validation(
                     month_rows.extend(fut.result())
 
         frame = pd.DataFrame(month_rows)
+        if frame.empty:
+            columns = (
+                list(existing_frame.columns)
+                if existing_frame is not None
+                else list(_EMPTY_SIGNAL_COLUMNS)
+            )
+            frame = pd.DataFrame(columns=columns)
         if existing_frame is not None and not existing_frame.empty:
             frame = pd.concat([existing_frame, frame], ignore_index=True)
             if not frame.empty and {"as_of", "code"}.issubset(frame.columns):
@@ -1148,10 +1494,18 @@ def run_regime_transition_validation(
                     ["as_of", "code"], kind="stable"
                 ).drop_duplicates(subset=["as_of", "code"], keep="last")
         frame = attach_instrument_names(frame, name_map)
+        frame, n_filled = backfill_labels(
+            frame,
+            panel,
+            horizon=horizon,
+            kappa_ret=kappa_ret,
+            kappa_eff=kappa_eff,
+            kappa_mae=kappa_mae,
+        )
+        if n_filled:
+            print(f"[INFO] month={month} backfilled label_trend_up rows={n_filled}")
         if shard_path is not None:
-            tmp = shard_path.with_suffix(".tmp")
-            frame.to_csv(tmp, index=False, encoding="utf-8-sig")
-            tmp.replace(shard_path)
+            _write_frame_atomic(shard_path, frame)
             if done_marker is not None:
                 done_marker.write_text("ok\n", encoding="utf-8")
         all_month_frames.append(frame)
@@ -1230,18 +1584,14 @@ def run_regime_transition_validation(
     }
 
     if output_dir is not None:
-        calibrated.to_csv(output_dir / "signals_oos.csv", index=False, encoding="utf-8-sig")
+        _write_frame_atomic(output_dir / "signals_oos.csv", calibrated)
         if not event_df.empty:
-            event_df.to_csv(output_dir / "event_metrics.csv", index=False, encoding="utf-8-sig")
-        pd.DataFrame([cal_summary]).to_csv(
-            output_dir / "calibration_by_fold.csv", index=False, encoding="utf-8-sig"
-        )
-        pd.DataFrame([cal_meta]).to_csv(
-            output_dir / "threshold_tradeoff.csv", index=False, encoding="utf-8-sig"
-        )
-        (output_dir / "go_nogo.json").write_text(
+            _write_frame_atomic(output_dir / "event_metrics.csv", event_df)
+        _write_frame_atomic(output_dir / "calibration_by_fold.csv", pd.DataFrame([cal_summary]))
+        _write_frame_atomic(output_dir / "threshold_tradeoff.csv", pd.DataFrame([cal_meta]))
+        _write_text_atomic(
+            output_dir / "go_nogo.json",
             json.dumps(go_eval, ensure_ascii=False, indent=2, default=str),
-            encoding="utf-8",
         )
         manifest = {
             "universe_mode": audit.mode,
@@ -1261,9 +1611,9 @@ def run_regime_transition_validation(
             "messages": list(audit.messages),
             "not_probability_fields": ["transition_score", "p_transition"],
         }
-        (output_dir / "run_manifest.json").write_text(
+        _write_text_atomic(
+            output_dir / "run_manifest.json",
             json.dumps(manifest, ensure_ascii=False, indent=2, default=str),
-            encoding="utf-8",
         )
         report = [
             "# REGIME_TRANSITION_VALIDATION",
@@ -1280,7 +1630,9 @@ def run_regime_transition_validation(
         ]
         for name, payload in (go_eval.get("checks") or {}).items():
             if isinstance(payload, dict) and "pass" in payload:
-                report.append(f"- {name}: {'PASS' if payload['pass'] else 'FAIL'} — {payload}")
+                flag = payload["pass"]
+                status = "N/A" if flag is None else ("PASS" if flag else "FAIL")
+                report.append(f"- {name}: {status} — {payload}")
             else:
                 report.append(f"- {name}: {payload}")
         report.extend(
@@ -1296,9 +1648,7 @@ def run_regime_transition_validation(
             counts = calibrated["signal_level"].value_counts().to_dict()
             for k, v in counts.items():
                 report.append(f"- {k}: {v}")
-        (output_dir / "REGIME_TRANSITION_VALIDATION.md").write_text(
-            "\n".join(report) + "\n", encoding="utf-8"
-        )
+        _write_text_atomic(output_dir / "REGIME_TRANSITION_VALIDATION.md", "\n".join(report) + "\n")
 
     return result
 
@@ -1405,21 +1755,22 @@ def main(argv: list[str] | None = None) -> int:
     print(f"[INFO] cluster universe codes={len(codes)} path={cluster_path}")
 
     resume = not bool(args.no_resume)
+    uri = str(args.provider_uri or QLIB_PROVIDER_URI)
     if resume and args.live_snapshot is None and args.eval_end:
         out_dir = Path(args.output_dir).expanduser()
-        month = month_key(pd.Timestamp(args.eval_end))
-        if day_already_scored(
-            out_dir / "shards" / f"{month}.signals.csv",
-            out_dir / "signals_oos.csv",
+        if regime_outputs_current(
+            out_dir,
             args.eval_end,
+            provider_uri=uri,
+            codes=codes,
+            horizon=int(args.horizon),
         ):
+            covered = calendar_covered_through(uri, args.eval_end)
             print(
-                f"[INFO] regime day already scored through {args.eval_end}; "
-                "skip qlib reload"
+                f"[INFO] regime day already scored through {covered} "
+                f"(as_of={args.eval_end}); skip qlib reload"
             )
             return 0
-
-    uri = str(args.provider_uri or QLIB_PROVIDER_URI)
     # load enough history before eval_start
     start = (pd.Timestamp(args.eval_start) - pd.tseries.offsets.BDay(400)).strftime(
         "%Y-%m-%d"
@@ -1494,9 +1845,9 @@ def main(argv: list[str] | None = None) -> int:
             manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
             manifest["live_snapshot"] = live_meta
             manifest["provisional_intraday"] = True
-            manifest_path.write_text(
+            _write_text_atomic(
+                manifest_path,
                 json.dumps(manifest, ensure_ascii=False, indent=2, default=str),
-                encoding="utf-8",
             )
     print(
         f"[OK] rows={len(signals)} go_no_go={result['go_no_go']} "

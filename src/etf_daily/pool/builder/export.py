@@ -17,6 +17,9 @@ _IDENTITY_COLS = [
     "reason",
     "n",
 ]
+# Consumed by compare.py, daily_review's CSV proxy, and audit cluster fields.
+_CLUSTER_METRIC_COLS = ["mean_corr", "mean_volatility", "mean_return", "avg_volume"]
+_DIAGNOSTIC_COLS = ["available_history_days", "recent_valid_days"]
 
 _FUND_LIST_DROP = {"序号", "基金代码", "基金简称"}
 _FUND_LIST_CODE_ALIASES = ("基金代码", "code", "fund_code", "证券代码", "代码", "代码ID")
@@ -51,12 +54,13 @@ def export_mapping(
     selection_cluster_df: pd.DataFrame | None = None,
     fund_list_csv: str | None = None,
 ) -> str:
-    """Write slim mapping CSVs: identity cols + fund_list extras (no metric dump).
+    """Write mapping CSVs: identity cols, cluster metrics, history, fund_list extras.
 
-    ``diagnostics_df`` and ``selection_cluster_df`` are accepted for call-site
-    compatibility but are not written to the CSV.
+    ``selection_cluster_df`` is accepted for call-site compatibility and is not written.
+    Cluster metrics come from ``cluster_df`` (the diagnostic clustering). History
+    day counts come from ``diagnostics_df``.
     """
-    del diagnostics_df, selection_cluster_df  # unused in slim export
+    del selection_cluster_df
     if out_csv is None:
         raise ValueError("out_csv is required")
 
@@ -80,11 +84,23 @@ def export_mapping(
         or (code_name_map.get(str(c)[2:]) if str(c).upper().startswith(("SH", "SZ")) else "")
     )
     df = df[["name", "code", "cluster", "diagnostic_cluster", "selection_cluster", "selected", "reason"]]
-    if cluster_df is not None and not cluster_df.empty and "n" in cluster_df.columns:
-        cluster_n = cluster_df.set_index("cluster")[["n"]]
-        df = df.join(cluster_n, on="cluster")
-    else:
+    join_cols: list[str] = []
+    if cluster_df is not None and not cluster_df.empty:
+        if "n" in cluster_df.columns:
+            join_cols.append("n")
+        join_cols.extend(col for col in _CLUSTER_METRIC_COLS if col in cluster_df.columns)
+    if join_cols:
+        cluster_extra = cluster_df.drop_duplicates(subset="cluster").set_index("cluster")[join_cols]
+        df = df.join(cluster_extra, on="cluster")
+    if "n" not in df.columns:
         df["n"] = np.nan
+    if diagnostics_df is not None and not diagnostics_df.empty and "code" in diagnostics_df.columns:
+        diag_cols = [col for col in _DIAGNOSTIC_COLS if col in diagnostics_df.columns]
+        if diag_cols:
+            diag = diagnostics_df[["code", *diag_cols]].drop_duplicates(subset="code", keep="first")
+            df = df.merge(diag, on="code", how="left")
+
+    metric_cols = [col for col in _CLUSTER_METRIC_COLS + _DIAGNOSTIC_COLS if col in df.columns]
 
     extra_cols: list[str] = []
     if fund_list_csv:
@@ -94,7 +110,8 @@ def export_mapping(
             if c in df.columns:
                 df[c] = df[c].fillna("")
 
-    df = df[_IDENTITY_COLS + extra_cols]
+    ordered = [col for col in _IDENTITY_COLS + metric_cols + extra_cols if col in df.columns]
+    df = df[ordered]
     df.to_csv(out_csv, index=False)
     print("Wrote mapping to", out_csv)
     if selected_csv:

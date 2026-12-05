@@ -119,6 +119,16 @@ def _code_blocked_by_family_force_keep(
     return family_id in families_with_force_keep
 
 
+def _top_global_score(members: Iterable[str], global_scores: pd.Series) -> float:
+    """Highest global percentile score among ``members``. Empty -> -inf."""
+    if not members or global_scores.empty:
+        return float(-np.inf)
+    scores = global_scores.reindex(list(members)).dropna()
+    if scores.empty:
+        return float(-np.inf)
+    return float(scores.max())
+
+
 def _build_multi_rep_candidate_caps(cluster_df: pd.DataFrame, target_count: int) -> pd.DataFrame:
     quota_rows = []
     for _, row in cluster_df.iterrows():
@@ -182,14 +192,16 @@ def _build_multi_rep_cluster_pool(
         lambda members: [code for code in members if float(history_days.get(code, 0.0)) >= MIN_SELECTION_HISTORY_DAYS]
         or list(members)
     )
+    global_return_scores = _return_scores(list(returns.columns), returns)
+    # Percentile ranks computed inside one cluster are ~1.0 for every cluster's
+    # best member, so the cap tie-break must use the global score.
     work_df["candidate_top_return"] = work_df["candidate_members"].apply(
-        lambda members: float(_return_scores(members, returns).iloc[0]) if members else -np.inf
+        lambda members: _top_global_score(members, global_return_scores)
     )
 
     cap_df = _build_multi_rep_candidate_caps(work_df, target_count)
     cap_map = dict(zip(cap_df["cluster"], cap_df["candidate_cap"]))
     raw_quota_map = dict(zip(cap_df["cluster"], cap_df["raw_quota"]))
-    global_return_scores = _return_scores(list(returns.columns), returns)
 
     # Pre-compute force_keep set so that a force_keep ETF which is already a
     # cluster member "consumes" that cluster's quota instead of letting the
@@ -387,6 +399,13 @@ def _build_multi_rep_cluster_pool(
                 if candidate in dedup:
                     continue
                 if candidate not in returns.columns:
+                    continue
+                if _code_blocked_by_family_force_keep(
+                    candidate,
+                    family_clusters,
+                    families_with_force_keep,
+                    normalized_keep_for_cluster,
+                ):
                     continue
                 if _passes_near_clone(candidate, dedup):
                     dedup.append(candidate)

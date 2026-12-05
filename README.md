@@ -59,13 +59,13 @@ etf-daily etl -- --full
 etf-daily etl -- --as-of 2026-10-26 --skip-dump
 ```
 
-- `etf-daily etl` skips funds whose local CSV is already at least today. It uses `dump_update` when `calendars/day.txt` exists, otherwise `dump_all`.
+- `etf-daily etl` skips funds whose local CSV already covers the latest trading day. The default `--as-of` is the earlier of today and the latest Sina bar of `sh510300`, so a run before the close or on a weekend does not re-download the whole universe. It uses `dump_update` when `calendars/day.txt` exists, otherwise `dump_all`.
 - `etf-daily etl -- --full` re-fetches every fund and always runs `dump_all`.
 - `--skip-dump` writes CSVs and the fund list only.
 
 ### `etf-daily pool`
 
-Builds the candidate pool and writes `cluster_mapping.csv`, `cluster_mapping_selected.csv`, and `cluster_mapping_selected.txt` under `paths.temp_dir`. See [docs/pool.md](docs/pool.md).
+Builds the candidate pool. Writes `cluster_mapping.csv` and `cluster_mapping_selected_YYYYMMDD.csv` under `paths.temp_dir`, and does not overwrite the hand-maintained `cluster_mapping_selected.csv`. `cluster_mapping_selected.txt` is filtered from that hand file. If the hand file is missing, the dated CSV is copied in as a seed. `--auto-selected-suffix -` writes the hand file directly. See [docs/pool.md](docs/pool.md).
 
 ### `etf-daily cluster-review`
 
@@ -77,7 +77,7 @@ Updates the regime-transition signal shard for the month of `--as-of` (today whe
 
 ### `etf-daily listing --as-of 2026-10-26`
 
-Draws one HTML per name from its listing date through that day. Frozen methods come from `$PLOTLY_ROOT/_train_cache`. A missing name is trained and added. HTML goes to `$PLOTLY_ROOT/20261026_from_listing`. Incremental mode appends each missing session after the newest older `*_from_listing` directory. Figure 12 is added unless `FIG12=0`.
+Draws one HTML per name from its listing date through that day. Frozen methods come from `$PLOTLY_ROOT/_train_cache`. A missing name is trained and added. HTML goes to `$PLOTLY_ROOT/20261026_from_listing`. Incremental mode appends the single new session after the newest older `*_from_listing` directory. A gap of more than one session redraws that name in full. Figure 12 is added unless `FIG12=0`.
 
 How to read figures 7–11: [docs/fair-path.md](docs/fair-path.md).
 
@@ -125,7 +125,7 @@ Run these during the session, while Qlib still has no bar for today. `--as-of` d
 etf-daily regime --skip-html --intraday
 etf-daily listing --intraday
 etf-daily hrp --dist-t 0.8
-etf-daily rules7 --listing-dir "$PLOTLY_ROOT/2026103_from_listing"
+etf-daily rules7 --listing-dir "$PLOTLY_ROOT/YYYYMMDD_from_listing"
 ```
 
 `listing` uses the newest directory under `runtime/decision_packs/intraday/{YYYYMMDD}/` that contains both `signals_oos.csv` and `live_snapshot.csv`. The formal shard under `runtime/decision_packs/20260720` stays as it was.

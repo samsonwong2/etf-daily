@@ -39,16 +39,12 @@ def load_shared_config(config_path: str | os.PathLike | None = None) -> dict:
 
     Resolution order:
       1. Explicit ``config_path`` argument.
-      2. ``src/etf_daily/pool/shared_filter_config.json`` (new canonical location).
-      3. Legacy ``2_filter/shared_filter_config.json`` for back-compat.
+      2. ``src/etf_daily/pool/shared_filter_config.json``.
     """
     candidates = []
     if config_path:
         candidates.append(Path(config_path))
     candidates.append(DEFAULT_SHARED_CONFIG)
-    # Legacy fallback so existing 2_filter/ config still works during migration.
-    legacy = _PACKAGE_ROOT.parent / "2_filter" / "shared_filter_config.json"
-    candidates.append(legacy)
 
     for cand in candidates:
         if cand and cand.exists():

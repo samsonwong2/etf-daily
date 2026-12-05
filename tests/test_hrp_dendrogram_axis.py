@@ -32,17 +32,17 @@ def test_style_hrp_no_heatmap_marks_center_pair():
     assert fig.layout.yaxis.minor.dtick == 0.05
     assert fig.layout.yaxis.title.text == "Distance"
 
-    assert len(fig.layout.shapes) == 1
-    line = fig.layout.shapes[0]
-    assert line.type == "line"
-    assert line.line.dash == "dash"
-    assert line.y0 == line.y1
-    assert abs(float(line.y0) - np.sqrt(0.1)) < 1e-12
-    assert float(line.x0) == 5
-    assert float(line.x1) == 35
+    assert len(fig.layout.shapes) == 4
+    heights = []
+    for line in fig.layout.shapes:
+        assert line.type == "line"
+        assert line.line.dash == "dash"
+        assert line.y0 == line.y1
+        assert float(line.x0) == 5
+        assert float(line.x1) == 35
+        heights.append(float(line.y0))
+    for guide_y in (0.2, 0.6, 0.8):
+        assert any(abs(y - guide_y) < 1e-12 for y in heights)
+    assert any(abs(y - np.sqrt(0.1)) < 1e-12 for y in heights)
 
-    assert len(fig.layout.annotations) == 1
-    note = fig.layout.annotations[0]
-    assert note.text == "乙 / 丙  ρ=0.80"
-    assert note.bgcolor == "white"
-    assert float(note.x) == 20
+    assert len(fig.layout.annotations) == 0

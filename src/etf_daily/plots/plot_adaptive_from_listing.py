@@ -45,6 +45,7 @@ import shutil
 import sys
 import traceback
 from concurrent.futures import ProcessPoolExecutor, as_completed
+from concurrent.futures.process import BrokenProcessPool
 from pathlib import Path
 from typing import Any
 
@@ -479,6 +480,7 @@ def _process_one_listing_code(
     fair_path_extra_trail_years: str,
 ) -> tuple[str, dict | None, dict | None, str | None]:
     from etf_daily.lib.incremental_from_listing import (
+        is_listing_overlay,
         ohlcv_fingerprint,
         try_incremental_html,
         write_book_csvs,
@@ -507,6 +509,7 @@ def _process_one_listing_code(
         )
 
         ohlcv = apply_live_snapshot_to_ohlcv(ohlcv, live, code=code, as_of=end_date)
+    last_bar_warn = _qlib_last_bar_warn(ohlcv, end_date)
     cfg = rt["configs"][code]
     name = rt["name_map"].get(code) or code
     summary_row: dict[str, Any] | None = None
@@ -569,6 +572,8 @@ def _process_one_listing_code(
             summary_row.pop("seg_df", None)
             summary_row["out"] = html_out.name
             summary_row["_incr_reason"] = reason
+            if last_bar_warn:
+                summary_row["_last_bar_warn"] = last_bar_warn
         else:
             fallback_reason = reason
     if not used_incr:
@@ -597,12 +602,13 @@ def _process_one_listing_code(
         )
         if fallback_reason:
             summary_row["_fallback_reason"] = fallback_reason
+        if last_bar_warn:
+            summary_row["_last_bar_warn"] = last_bar_warn
     # Only record success after pool + HTML exist.
-    htmls = list(out_dir.glob(f"regime_transition_{code}_*_adaptive.html"))
     htmls = [
         p
-        for p in htmls
-        if "_fig9" not in p.stem and "_fig10" not in p.stem and "_oracle" not in p.stem
+        for p in out_dir.glob(f"regime_transition_{code}_*_adaptive.html")
+        if not is_listing_overlay(p.name)
     ]
     if not htmls:
         raise RuntimeError(f"no HTML for {code} under {out_dir}")
@@ -646,17 +652,42 @@ def _listing_one_worker(code: str) -> tuple[str, dict | None, dict | None, str |
             incremental_close_tol=ctx["incremental_close_tol"],
             fair_path_extra_trail_years=ctx["fair_path_extra_trail_years"],
         )
-    except Exception as exc:  # noqa: BLE001
-        return code, None, None, str(exc)
+    except Exception:  # noqa: BLE001
+        return code, None, None, traceback.format_exc()
+
+
+def _qlib_last_bar_warn(ohlcv: pd.DataFrame, end_date: str) -> str | None:
+    """Warn when Qlib has no bar on ``end_date``.
+
+    Incremental mode then copies yesterday's page under today's filename, and
+    ``listing_dates.csv`` still records ``plot_end`` as the requested day.
+    """
+    if ohlcv is None or ohlcv.empty:
+        return None
+    if "datetime" in ohlcv.columns:
+        last = pd.to_datetime(ohlcv["datetime"], errors="coerce").max()
+    else:
+        last = pd.to_datetime(pd.Index(ohlcv.index), errors="coerce").max()
+    if pd.isna(last):
+        return None
+    last_day = pd.Timestamp(last).normalize()
+    end = pd.Timestamp(end_date).normalize()
+    if last_day < end:
+        return (
+            f"last Qlib bar {last_day.strftime('%Y-%m-%d')} "
+            f"is before {end.strftime('%Y-%m-%d')}"
+        )
+    return None
 
 
 def listing_page_path(out_dir: Path, code: str, end: str) -> Path | None:
     """Existing from-listing HTML for this end date, ignoring side overlays."""
+    from etf_daily.lib.incremental_from_listing import is_listing_overlay
+
     end_tag = pd.Timestamp(end).strftime("%Y%m%d")
     code_u = str(code).upper()
     for path in out_dir.glob(f"regime_transition_{code_u}_*_{end_tag}_adaptive.html"):
-        stem = path.stem
-        if any(token in stem for token in ("_fig9", "_fig10", "_oracle")):
+        if is_listing_overlay(path.name):
             continue
         if path.is_file() and path.stat().st_size > 0:
             return path
@@ -729,16 +760,22 @@ def _run_listing_batch(
     ) -> None:
         if err is None and listing_row is not None and summary_row is not None:
             clean_summary = {
-                k: v
-                for k, v in summary_row.items()
-                if k not in {"_incr_reason", "_fallback_reason"}
+                k: v for k, v in summary_row.items() if not str(k).startswith("_")
             }
             listing_rows.append(listing_row)
             summary_rows.append(clean_summary)
             incr = summary_row.get("_incr_reason")
             fallback = summary_row.get("_fallback_reason")
+            last_bar_warn = summary_row.get("_last_bar_warn")
+            if last_bar_warn:
+                print(f"[WARN] {code}: {last_bar_warn}")
             if incr in {"ok", "same"}:
                 print(f"[{idx}/{n_codes}] INCREMENT html {code} reason={incr}")
+            elif fallback == "gap":
+                print(
+                    f"[{idx}/{n_codes}] FALLBACK full {code} reason=gap "
+                    "(more than one new session; incremental appends only the next bar)"
+                )
             elif fallback:
                 print(f"[{idx}/{n_codes}] FALLBACK full {code} reason={fallback}")
             if "method" in clean_summary:
@@ -779,26 +816,54 @@ def _run_listing_batch(
                     incremental_close_tol=ctx["incremental_close_tol"],
                     fair_path_extra_trail_years=ctx["fair_path_extra_trail_years"],
                 )
+            except Exception:  # noqa: BLE001
+                listing_row, summary_row, err = None, None, traceback.format_exc()
+            try:
                 _record(code, listing_row, summary_row, err, i)
-            except Exception as exc:  # noqa: BLE001
-                _record(code, None, None, str(exc), i)
+            except RuntimeError:
+                if not fail_fast:
+                    raise
+                print("[WARN] fail-fast stopped the batch; writing finished codes")
+                return listing_rows, summary_rows, errors
         return listing_rows, summary_rows, errors
 
     done = 0
-    with ProcessPoolExecutor(
-        max_workers=jobs,
-        initializer=_init_parallel_listing_worker,
-        initargs=(ctx,),
-    ) as pool_exec:
-        futs = {pool_exec.submit(_listing_one_worker, code): code for code in codes}
-        for fut in as_completed(futs):
-            code, listing_row, summary_row, err = fut.result()
-            done += 1
-            try:
-                _record(code, listing_row, summary_row, err, done)
-            except RuntimeError:
-                if fail_fast:
-                    raise
+    try:
+        with ProcessPoolExecutor(
+            max_workers=jobs,
+            initializer=_init_parallel_listing_worker,
+            initargs=(ctx,),
+        ) as pool_exec:
+            futs = {pool_exec.submit(_listing_one_worker, code): code for code in codes}
+            for fut in as_completed(futs):
+                code = futs[fut]
+                try:
+                    code, listing_row, summary_row, err = fut.result()
+                except BrokenProcessPool as exc:
+                    traceback.print_exc()
+                    errors.append(dict(code=code, error=f"BrokenProcessPool: {exc}"))
+                    print(
+                        f"[WARN] process pool broke at {code}; "
+                        f"keeping {len(listing_rows)} finished codes"
+                    )
+                    break
+                done += 1
+                try:
+                    _record(code, listing_row, summary_row, err, done)
+                except RuntimeError:
+                    if fail_fast:
+                        raise
+    except BrokenProcessPool as exc:
+        if not any(str(item.get("error", "")).startswith("BrokenProcessPool") for item in errors):
+            traceback.print_exc()
+            errors.append(dict(code="", error=f"BrokenProcessPool: {exc}"))
+            print(
+                f"[WARN] process pool broke; keeping {len(listing_rows)} finished codes"
+            )
+    except RuntimeError:
+        if not fail_fast:
+            raise
+        print("[WARN] fail-fast stopped the batch; writing finished codes")
     return listing_rows, summary_rows, errors
 
 

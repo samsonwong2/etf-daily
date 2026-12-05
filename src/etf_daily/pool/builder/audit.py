@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import argparse
 import os
+import re
 import struct
 import sys
 from pathlib import Path
@@ -26,6 +27,7 @@ import pandas as pd
 
 from . import constants as C
 from . import data_loading as _dl
+from .code_utils import load_manual_keep_codes
 from .config import load_shared_config
 
 _REPO_ROOT = next((p for p in Path(__file__).resolve().parents if (p / "pyproject.toml").is_file()), Path.cwd())
@@ -52,16 +54,23 @@ DEFAULT_MIN_REGRET = 0.10
 DEFAULT_FUTURE_END = pd.Timestamp.today().normalize().strftime("%Y-%m-%d")
 
 
+def force_keep_codes() -> list[str]:
+    """ALWAYS_KEEP plus the manual whitelist. These survive ``EXCLUDE_TYPES``."""
+    manual = load_manual_keep_codes(C.MANUAL_KEEP_CODES_FILE)
+    return list(dict.fromkeys([*C.ALWAYS_KEEP_CODES, *manual]))
+
+
 def _make_cluster_module_shim(shared_config_path: str | None = None) -> SimpleNamespace:
     """Build a back-compat shim that exposes everything the audit needs."""
     cfg = load_shared_config(shared_config_path)
     provider_uri = cfg["provider_uri"]
     test_period = tuple(cfg["test_period"])
     fund_list_csv = cfg["fund_list_csv"]
+    keeps = force_keep_codes()
 
     def _build_code_name_map_shim(csv_path, exclude_types=None, inception_cutoff=None,
                                   manual_excludes=None, cluster_excludes=None,
-                                  cluster_reference_map_csv=None):
+                                  cluster_reference_map_csv=None, force_keep_codes=None):
         return _dl.build_code_name_map(
             csv_path,
             exclude_types=exclude_types,
@@ -69,6 +78,7 @@ def _make_cluster_module_shim(shared_config_path: str | None = None) -> SimpleNa
             manual_excludes=manual_excludes,
             cluster_excludes=cluster_excludes,
             cluster_reference_map_csv=cluster_reference_map_csv,
+            force_keep_codes=keeps if force_keep_codes is None else force_keep_codes,
         )
 
     def _load_data_shim(instruments, excluded_codes=None):
@@ -90,6 +100,7 @@ def _make_cluster_module_shim(shared_config_path: str | None = None) -> SimpleNa
         EXCLUDE_TYPES=C.EXCLUDE_TYPES,
         ALWAYS_DROP_CODES=C.ALWAYS_DROP_CODES,
         ALWAYS_DROP_CLUSTER_CODES=C.ALWAYS_DROP_CLUSTER_CODES,
+        FORCE_KEEP_CODES=keeps,
         TARGET_SELECTED_COUNT=C.TARGET_SELECTED_COUNT,
         RULE=C.RULE,
         DIST_T=C.DIST_T,
@@ -122,7 +133,9 @@ def qfq_window(
     if codes is not None:
         keep = [code for code in codes if code in sliced.columns]
         sliced = sliced.loc[:, keep]
-    sliced = sliced.sort_index().ffill().bfill()
+    # ffill holes in the middle only. A leading backfill would invent a flat
+    # history for a fund that listed inside the window.
+    sliced = sliced.sort_index().ffill()
     return _qfq_adjust_close(sliced, stage="pool_builder.qfq_window")
 
 
@@ -134,11 +147,64 @@ def window_bounds(build_end: str, future_end: str, windows: List[int]) -> tuple[
     return review_start, audit_start
 
 
-def _raw_close_covers(raw_close: pd.DataFrame, start_date: str, end_date: str) -> bool:
+# A review requested before the close, or on a weekend, is one business day
+# behind the last bar. Anything older than that is a stale store.
+ANCHOR_STALE_BUSINESS_DAYS = 1
+
+
+def business_day_gap(earlier: str, later: str) -> int:
+    """Business days strictly after ``earlier`` and on or before ``later``."""
+    start = pd.Timestamp(earlier).normalize()
+    end = pd.Timestamp(later).normalize()
+    if pd.isna(start) or pd.isna(end) or start >= end:
+        return 0
+    return max(0, len(pd.bdate_range(start, end)) - 1)
+
+
+def anchor_is_stale(anchor: str, requested: str, *, limit: int = ANCHOR_STALE_BUSINESS_DAYS) -> bool:
+    return business_day_gap(anchor, requested) > limit
+
+
+def _last_session_on_or_before(provider_uri: str | os.PathLike, end_date: str) -> pd.Timestamp | None:
+    try:
+        calendar = _load_qlib_day_calendar(provider_uri)
+    except (RuntimeError, OSError):
+        return None
+    end_ts = pd.Timestamp(end_date).normalize()
+    last: pd.Timestamp | None = None
+    for day in calendar:
+        ts = pd.Timestamp(day).normalize()
+        if ts <= end_ts and (last is None or ts > last):
+            last = ts
+    return last
+
+
+def _raw_close_covers(
+    raw_close: pd.DataFrame,
+    start_date: str,
+    end_date: str,
+    provider_uri: str | os.PathLike | None = None,
+) -> bool:
+    """True when ``raw_close`` already holds the last session on or before ``end_date``.
+
+    A panel that ends the session before a holiday or an unclosed day still covers
+    that request. A panel whose last bar is older than the calendar's last session
+    does not, and the caller should read again.
+    """
     if raw_close is None or raw_close.empty:
         return False
     idx = pd.to_datetime(raw_close.index)
-    return bool(idx.min() <= pd.Timestamp(start_date) and idx.max() >= pd.Timestamp(end_date))
+    if idx.min() > pd.Timestamp(start_date):
+        return False
+    on_or_before = idx[idx <= pd.Timestamp(end_date)]
+    if len(on_or_before) == 0:
+        return False
+    last_bar = pd.Timestamp(on_or_before.max()).normalize()
+    if provider_uri:
+        last_session = _last_session_on_or_before(provider_uri, end_date)
+        if last_session is not None:
+            return last_bar >= last_session
+    return not anchor_is_stale(str(last_bar.date()), end_date)
 
 
 # ────────────────────────────────────────────────────────────────────────────
@@ -189,6 +255,8 @@ def load_mapping_csv(mapping_csv: str) -> pd.DataFrame:
     df = df[df["cluster"].notna()].copy()
     df["cluster"] = df["cluster"].astype(int)
     df["selected"] = _normalize_selected(df["selected"])
+    if "selection_cluster" in df.columns:
+        df["selection_cluster"] = pd.to_numeric(df["selection_cluster"], errors="coerce")
     for col in ("name", "n", "mean_corr", "mean_volatility", "mean_return", "avg_volume"):
         if col not in df.columns:
             df[col] = "" if col == "name" else np.nan
@@ -203,11 +271,13 @@ def resolve_fund_list_path(cluster_module) -> str:
 
 
 def build_code_map_state(cluster_module, mapping_df: pd.DataFrame):
+    keep = getattr(cluster_module, "FORCE_KEEP_CODES", None)
     code_map, excluded_codes, selected_codes = cluster_module.build_code_name_map(
         resolve_fund_list_path(cluster_module),
         cluster_module.EXCLUDE_TYPES,
         cluster_module.INCEPTION_CUTOFF,
         manual_excludes=cluster_module.ALWAYS_DROP_CODES,
+        force_keep_codes=keep,
     )
     return code_map, excluded_codes, list(dict.fromkeys(selected_codes))
 
@@ -286,15 +356,92 @@ def build_selected_by_cluster(mapping_df: pd.DataFrame) -> Dict[int, List[str]]:
     return selected_df.groupby("cluster")["code"].apply(list).to_dict()
 
 
-def pick_primary_rep(codes: List[str], reason_map: Dict[str, str], cluster_id: int) -> Optional[str]:
+_REASON_RANK = re.compile(r"(?:^|_)cluster_(\d+)_rank_(\d+)(?:_|$)")
+
+
+def _selection_cluster_by_code(mapping_df: pd.DataFrame) -> Dict[str, int]:
+    """Code -> selection-cluster id. Missing or blank ids are omitted."""
+    if "selection_cluster" not in mapping_df.columns:
+        return {}
+    numeric = pd.to_numeric(mapping_df["selection_cluster"], errors="coerce")
+    out: Dict[str, int] = {}
+    for code, value in zip(mapping_df["code"].astype(str), numeric):
+        if pd.isna(value):
+            continue
+        out[str(code).strip()] = int(value)
+    return out
+
+
+def _volume_of(code: str, volume_by_code: Dict[str, float] | None) -> float:
+    if not volume_by_code:
+        return np.nan
+    raw = volume_by_code.get(code, volume_by_code.get(str(code).strip(), np.nan))
+    value = pd.to_numeric(raw, errors="coerce")
+    return float(value) if pd.notna(value) else np.nan
+
+
+def pick_primary_rep_detail(
+    codes: List[str],
+    reason_map: Dict[str, str],
+    cluster_id: int | Dict[str, int],
+    volume_by_code: Dict[str, float] | None = None,
+) -> tuple[Optional[str], str]:
+    """Lowest-rank representative, and how it was chosen.
+
+    ``cluster_id`` is the id embedded in ``reason`` (``cluster_{id}_rank_{n}``),
+    or a map from code to that id. It is not the diagnostic cluster. The match
+    is exact, so ``cluster_9`` does not hit ``cluster_94``. A hand-picked code
+    often has no rank tag; then ``forced_keep`` wins, otherwise the highest
+    build-window volume, otherwise the first code.
+    """
     if not codes:
-        return None
-    suffix = f"cluster_{cluster_id}"
+        return None, ""
+
+    def _selection_id(code: str) -> int | None:
+        if isinstance(cluster_id, dict):
+            raw = cluster_id.get(code)
+            if raw is None or (isinstance(raw, float) and pd.isna(raw)):
+                return None
+            try:
+                return int(raw)
+            except (TypeError, ValueError):
+                return None
+        return int(cluster_id)
+
+    ranked: list[tuple[int, str]] = []
     for code in codes:
-        reason = reason_map.get(code, "")
-        if suffix in reason or reason == "forced_keep":
-            return code
-    return codes[0]
+        sid = _selection_id(code)
+        if sid is None:
+            continue
+        reason = str(reason_map.get(code, "") or "")
+        for match in _REASON_RANK.finditer(reason):
+            if int(match.group(1)) == sid:
+                ranked.append((int(match.group(2)), code))
+                break
+    order = {code: index for index, code in enumerate(codes)}
+    if ranked:
+        ranked.sort(key=lambda item: (item[0], order[item[1]]))
+        return ranked[0][1], "rank_tag"
+    for code in codes:
+        if str(reason_map.get(code, "") or "") == "forced_keep":
+            return code, "forced_keep"
+    scored = [(_volume_of(code, volume_by_code), code) for code in codes]
+    scored = [(vol, code) for vol, code in scored if pd.notna(vol)]
+    if scored:
+        scored.sort(key=lambda item: (-item[0], order[item[1]]))
+        return scored[0][1], "highest_volume"
+    return codes[0], "first_listed"
+
+
+def pick_primary_rep(
+    codes: List[str],
+    reason_map: Dict[str, str],
+    cluster_id: int | Dict[str, int],
+    volume_by_code: Dict[str, float] | None = None,
+) -> Optional[str]:
+    """Lowest-rank representative for a selection cluster. See :func:`pick_primary_rep_detail`."""
+    code, _source = pick_primary_rep_detail(codes, reason_map, cluster_id, volume_by_code)
+    return code
 
 
 def _load_qlib_day_calendar(provider_uri: str | os.PathLike) -> list[str]:
@@ -364,7 +511,7 @@ def load_close_from_qlib_bins(
 
     close = pd.DataFrame(chunks).sort_index()
     close.index.name = "Date"
-    close = close.sort_index().ffill().bfill()
+    close = close.sort_index().ffill()
     return _qfq_adjust_close(close, stage="pool_builder.load_close_from_qlib_bins")
 
 
@@ -417,7 +564,8 @@ def fetch_close_prices(
     end_date: str,
     raw_close: pd.DataFrame | None = None,
 ) -> pd.DataFrame:
-    if raw_close is not None and _raw_close_covers(raw_close, start_date, end_date):
+    provider_uri = getattr(cluster_module, "PROVIDER_URI", None)
+    if raw_close is not None and _raw_close_covers(raw_close, start_date, end_date, provider_uri):
         print(f"[INFO] Reusing raw close for {start_date}..{end_date}")
         return qfq_window(raw_close, start_date, end_date, codes)
     raw = cluster_module.D.features(
@@ -431,7 +579,7 @@ def fetch_close_prices(
     close = raw["$close"].unstack(level="instrument")
     close.index = pd.to_datetime(close.index)
     close.index.name = "Date"
-    close = close.sort_index().fillna(method="ffill").fillna(method="bfill")
+    close = close.sort_index().ffill()
     return _qfq_adjust_close(close, stage="pool_builder.fetch_close_prices")
 
 
@@ -498,29 +646,22 @@ def compute_trailing_return_metrics(close: pd.DataFrame, as_of: str, windows: Li
         series = close[code]
         for window in windows:
             start_pos = end_pos - window
-            if start_pos < 0:
+            # The bar that opens the window must exist. A later first print is a
+            # new listing, not a flat backfilled history.
+            start_price = series.iloc[start_pos] if start_pos >= 0 else np.nan
+            if pd.isna(start_price) or start_price == 0 or pd.isna(end_price) or end_price == 0:
                 row[f"fwd_ret_{window}d"] = np.nan
                 row[f"fwd_max_upside_{window}d"] = np.nan
                 row[f"fwd_drawdown_{window}d"] = np.nan
                 continue
             trail_slice = series.iloc[start_pos : end_pos + 1].dropna()
-            if trail_slice.empty:
-                row[f"fwd_ret_{window}d"] = np.nan
-                row[f"fwd_max_upside_{window}d"] = np.nan
-                row[f"fwd_drawdown_{window}d"] = np.nan
-                continue
-            start_price = trail_slice.iloc[0]
-            if pd.isna(start_price) or start_price == 0:
-                row[f"fwd_ret_{window}d"] = np.nan
-                row[f"fwd_max_upside_{window}d"] = np.nan
-                row[f"fwd_drawdown_{window}d"] = np.nan
-                continue
             row[f"fwd_ret_{window}d"] = end_price / start_price - 1.0
             row[f"fwd_max_upside_{window}d"] = trail_slice.max() / start_price - 1.0
             row[f"fwd_drawdown_{window}d"] = trail_slice.min() / start_price - 1.0
         rows.append(row)
 
     future_df = pd.DataFrame(rows)
+    future_df.attrs["anchor_date"] = pd.Timestamp(close.index[end_pos]).strftime("%Y-%m-%d")
     for window in windows:
         col = f"fwd_ret_{window}d"
         future_df[f"market_ret_rank_{window}d"] = future_df[col].rank(pct=True, method="average")
@@ -643,7 +784,9 @@ def add_regret_fields(df: pd.DataFrame, windows: List[int], portfolio_returns: D
 
 
 def build_portfolio_returns(audit_base: pd.DataFrame, selected_codes: List[str], windows: List[int]) -> Dict[int, float]:
-    selected_df = audit_base[audit_base["code"].isin(set(selected_codes))]
+    selected_keys = {str(code).strip().upper() for code in selected_codes if str(code).strip()}
+    code_keys = audit_base["code"].astype(str).str.strip().str.upper()
+    selected_df = audit_base[code_keys.isin(selected_keys)]
     result = {}
     for window in windows:
         col = f"fwd_ret_{window}d"
@@ -678,10 +821,22 @@ def build_audit_table(cluster_module, state, future_end: str, windows: List[int]
     audit_df = mapping_df.merge(build_metric_df, on="code", how="left")
     audit_df = audit_df.merge(future_metric_df, on="code", how="left")
 
+    selection_by_code = _selection_cluster_by_code(mapping_df)
+    volume_by_code: Dict[str, float] = {}
+    if not build_metric_df.empty and "stock_avg_volume" in build_metric_df.columns:
+        volume_by_code = dict(zip(build_metric_df["code"].astype(str), build_metric_df["stock_avg_volume"]))
     selected_rep_codes = {}
+    selected_rep_sources: Dict[int, str] = {}
     for cluster_id in sorted(member_map):
         final_codes = final_by_cluster.get(cluster_id, [])
-        selected_rep_codes[cluster_id] = pick_primary_rep(final_codes, final_reasons, cluster_id)
+        rep_code, rep_source = pick_primary_rep_detail(
+            final_codes,
+            final_reasons,
+            selection_by_code,
+            volume_by_code=volume_by_code,
+        )
+        selected_rep_codes[cluster_id] = rep_code
+        selected_rep_sources[cluster_id] = rep_source
 
     audit_df["cluster_size"] = audit_df["n"]
     audit_df["cluster_mean_corr"] = audit_df["mean_corr"]
@@ -691,6 +846,9 @@ def build_audit_table(cluster_module, state, future_end: str, windows: List[int]
     audit_df["cluster_has_selected_rep"] = audit_df["cluster"].map(lambda c: bool(selected_rep_codes.get(int(c))))
     audit_df["selected_rep_code"] = audit_df["cluster"].map(lambda c: selected_rep_codes.get(int(c)))
     audit_df["selected_rep_name"] = audit_df["selected_rep_code"].map(lambda c: safe_lookup_name(c, name_map) if pd.notna(c) else "")
+    audit_df["selected_rep_source"] = audit_df["cluster"].map(
+        lambda c: selected_rep_sources.get(int(c), "") if pd.notna(c) else ""
+    )
 
     corr_to_rep = []
     dist_to_rep = []

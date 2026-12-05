@@ -56,10 +56,11 @@ AS_OF_TAG="$(date -d "${AS_OF}" +%Y%m%d)"
 : "${HRP_OUTPUT_DIR:?Set HRP_OUTPUT_DIR in config.env}"
 
 echo "accept 1/8 etl"
-"$PY" -m etf_daily etl
+"$PY" -m etf_daily etl -- --as-of "$AS_OF"
 
 echo "accept 2/8 pool"
-"$PY" -m etf_daily pool
+# Dated machine pool only. cluster-review below reads the hand-maintained CSV.
+"$PY" -m etf_daily pool --auto-selected-suffix "$AS_OF_TAG"
 
 echo "accept 3/8 cluster review"
 "$PY" -m etf_daily cluster-review \

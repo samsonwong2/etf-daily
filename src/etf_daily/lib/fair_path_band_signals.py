@@ -28,6 +28,11 @@ FIG_PANELS: tuple[tuple[str, float, str], ...] = (
     ("fig11", 1.0 / 12.0, "1个月"),
 )
 
+# rules7 buys and sells use fig7–fig10. fig11 stays on the default plot path.
+RULES7_PANELS: tuple[tuple[str, float, str], ...] = tuple(
+    panel for panel in FIG_PANELS if panel[0] != "fig11"
+)
+
 # fig7–fig10 overlay an EWMA residual rail on the expanding P95. fig11 does not.
 EWMA_OVERLAY_YEARS: frozenset[float] = frozenset(
     years for key, years, _label in FIG_PANELS if key != "fig11"
@@ -178,6 +183,24 @@ def load_ohlcv_from_regime_html(path: Path | str) -> tuple[pd.Series, pd.DataFra
     return ohlcv_from_traces(data, source=path)
 
 
+# One process, one parse of a given file. rules7 rereads the anchor
+# (SH510300, tens of MB) for every name; the key includes mtime so a rewritten
+# file is parsed again. Callers receive copies and can mutate them.
+_REGIME_OHLCV_CACHE: dict[tuple[str, int], tuple[pd.Series, pd.DataFrame]] = {}
+
+
+def load_regime_ohlcv_cached(path: Path | str) -> tuple[pd.Series, pd.DataFrame]:
+    """``load_ohlcv_from_regime_html`` cached by resolved path and mtime."""
+    html = Path(path).expanduser().resolve()
+    key = (str(html), html.stat().st_mtime_ns)
+    hit = _REGIME_OHLCV_CACHE.get(key)
+    if hit is None:
+        hit = load_ohlcv_from_regime_html(html)
+        _REGIME_OHLCV_CACHE[key] = hit
+    close, ohlcv = hit
+    return close.copy(), ohlcv.copy()
+
+
 def find_regime_html(listing_dir: Path, code: str) -> Path | None:
     """Resolve regime_transition HTML for a symbol under listing_dir."""
     code = code.upper()
@@ -230,14 +253,18 @@ def compute_multi_scale_frame(
     close: pd.Series,
     *,
     min_bars_fn=None,
+    panels: tuple[tuple[str, float, str], ...] | None = None,
 ) -> pd.DataFrame:
-    """One row per date; columns path/g/upper/lower/gap per fig panel."""
+    """One row per date; columns path/g/upper/lower/gap per fig panel.
+
+    ``panels=None`` is fig7–fig11. Pass ``RULES7_PANELS`` to skip fig11.
+    """
     pm = _load_plot_mod()
     if min_bars_fn is None:
         min_bars_fn = pm._trail_fit_min_bars
     idx = close.index
     out: dict[str, pd.Series] = {"px": close.astype(float)}
-    for key, years, _ in FIG_PANELS:
+    for key, years, _ in (FIG_PANELS if panels is None else panels):
         path, g = pm.trailing_log_trend_price_path(
             close,
             trail_years=float(years),
@@ -668,6 +695,7 @@ def build_quiet_discount_frame(
     rv5_anchor: pd.Series | None = None,
     fig7_gap_max: float = -0.12,
     vol5_pct_max: float = 0.30,
+    panels: tuple[tuple[str, float, str], ...] | None = None,
 ) -> pd.DataFrame:
     """Combine fig3 vol + fig4 need/gap + fig7–11 path columns for quiet_discount.
 
@@ -685,7 +713,7 @@ def build_quiet_discount_frame(
     s.index = pd.DatetimeIndex(pd.to_datetime(s.index)).normalize()
     s = s[~s.index.duplicated(keep="last")].sort_index()
 
-    ms = compute_multi_scale_frame(s)
+    ms = compute_multi_scale_frame(s, panels=panels)
     vol = compute_volatility_regime_frame(s)
     vol = vol.copy()
     vol["as_of"] = pd.to_datetime(vol["as_of"]).dt.normalize()

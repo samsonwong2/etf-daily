@@ -7,10 +7,14 @@
 
 ## 0. 一句话
 
+只有生产 `hold_up` 的三角能下单；图7–11 只是辅助，用来过滤和观察，不能单独当买卖点。
+
 | 层级 | 能否单独下单 | 说明 |
 |---|---|---|
-| **生产** | 否 | 只有绿三角「进入上涨态」= BUY；红三角「离上涨态」= SELL |
-| **辅助** | 是 | 多尺度 path / 上下轨 / `g` → 抄底观察、减仓、R:R 量化；需 checklist 打分 |
+| **生产** | 是 | 只有绿三角「进入上涨态」= BUY；红三角「离上涨态」= SELL |
+| **辅助** | 否 | 多尺度 path / 上下轨 / `g` → 抄底观察、减仓参考、R:R 量化；需 checklist 打分，最多到「小仓试验 / 等确认」 |
+
+> 文中 ED / RU 是主图上的诊断标签，`GLOSSARY.md` 里没有收录，口径以 HTML 图例为准。
 
 ---
 
@@ -24,7 +28,8 @@
 | **上下轨** | `upper/lower = path · exp(±δ)`，`δ=P95(|ln(c/p)|)` 因果扩展 | ≠ 硬止损；极端日可刺穿 |
 | **相对路径因果分位** | 悬停：`|ln(c/path)|` 在历史≤t 的经验分位，path 上为正（`+P72`）、下为负（`-P45`）；与轨同一残差定义 | ≠ 收益分位；`±P95` 约等于贴上/下轨 |
 
-图7–11：**红虚线** = OLS 路径年化 `g`；实现 CAGR 只作图例/悬停数字，与路径 g 本可不同。仅窗口不同（2年 / 1年 / 6个月 / 3个月 / 1个月），**不是五套独立系统**。环境变量 `FAIR_PATH_SHOW_REALIZED_CAGR=0` 可关闭实现 CAGR 数字。
+图7–11：**红虚线** = OLS 路径 `path`，它的斜率年化就是 `g`；实现 CAGR 只作图例/悬停数字，与路径 `g` 本可不同。
+图7–10 除 P95 轨（点线）外还叠有 EWMA 轨（青色上轨 / 粉色下轨，见 [fair-path.md](fair-path.md) §6）。**本文所有「上轨 / 下轨」都指 expanding P95 轨**，不是 EWMA 轨；原因见 §11。仅窗口不同（2年 / 1年 / 6个月 / 3个月 / 1个月），**不是五套独立系统**。环境变量 `FAIR_PATH_SHOW_REALIZED_CAGR=0` 可关闭实现 CAGR 数字。
 
 ---
 
@@ -71,10 +76,13 @@
 
 **图11 单独禁止：** B3b 只能作为 B3 的一条支路，**不能**单凭图11 决定买卖。
 
+**B3 的筛选力很弱：** B3a / B3b / B3c 是「或」。1 个月窗口的 OLS 残差大致对称，收盘 ≥ 图11 path 的日子本来就接近一半，B3b 几乎不筛选。B3 的作用是挡掉「仍在创新低」的日子，不是确认反转。
+
 ### 3.3 动作判定（勾完直接读）
 
 | 勾选结果 | 动作 | 仓位建议 |
 |---|---|---|
+| B1 **不过** | 无辅助信号（不看 B2/B3） | 0 |
 | B1 过、B2 **不过** | **禁止**（跌刀） | 0 |
 | B1+B2 过、B3 **不过** | 观察清单 | 0；明日再扫 B3 |
 | **B1+B2+B3 全过**、无绿三角 | **辅助买观察** | 小仓试验 / 等确认 |
@@ -108,9 +116,9 @@ B3: ≥path10☐  ≥path11☐  昨触今收☐  → B3☐
 
 | # | 条件 | 图/数据 | 通过标准（默认阈值） |
 |---|---|---|---|
-| B1 | 深折价或触轨 | 图9/10 | 收盘 ≤ 下轨，或相对图8 path 折价 ≤ −15% |
+| B1 | 深折价或触轨 | 图9/10（触轨）、图8（折价） | 图9 或图10 收盘 ≤ 下轨，或相对图8 path 折价 ≤ −15% |
 | B2 | 长尺未坏 | 图7 或 图8 | `g > 0`，或 path 近 20 日仍抬升 |
-| B3 | 短尺止跌 | 图10 或 图11 | 收盘 ≥ 对应 path，或收在下轨之上（前一日曾 ≤ 下轨） |
+| B3 | 短尺止跌 | 图10 或 图11 | 图10 或图11 收盘 ≥ 对应 path；或图10 前一日收盘 ≤ 下轨且今日收盘 > 下轨（同 §3 的 B3c） |
 | B4 | 无冲突 / 有修复 | 主图 + ED/RU | 无 ED；或 `range`+RU；`down`+无 RU → 不通过 |
 | B5 | R:R 合格 | 图8/10 path + ATR | 目标=回 path 或半折价；止损=−1 ATR；R:R ≥ 2 |
 | **B6 生产确认** | hold_up | 主图 | **绿三角 / regime→up** → 升为生产级买点 |
@@ -153,8 +161,13 @@ B3: ≥path10☐  ≥path11☐  昨触今收☐  → B3☐
 ```
 Reward% = 目标价 / 买价 − 1    （目标价 = 对应 fig path，或 (买价+path)/2）
 Risk%   = 买价 / 止损价 − 1    （止损价 = 买价 − 1×ATR20，或买日低点 − ε）
-R:R     = Reward% / Risk%      （主观抄底希望 ≥ 2～3，再乘置信折扣 0.3～0.6）
+R:R     = Reward% / Risk%
 ```
+
+- 与 `_rr_reward_risk`（`fair_path_band_signals.py`）一致：Reward 以买价为底，Risk 以止损价为底。两个分母不同，ATR 小时差别可忽略，止损很宽时 R:R 会被略微压低。
+- 代码要求 `目标价 > 买价` 且 `止损价 < 买价`，否则不给 R:R。B5 默认阈值是 R:R ≥ 2，主观抄底可以自己要求 2～3。
+- 买价已在目标 path 之上时（例如 B3a 已收盘 ≥ 图10 path），图10 目标没有空间，B5 只能靠图8 目标过关。
+- 给 R:R 再打个人折扣（如 0.3～0.6）是主观做法，代码里没有这一步。
 
 ---
 
@@ -162,18 +175,29 @@ R:R     = Reward% / Risk%      （主观抄底希望 ≥ 2～3，再乘置信折
 
 | 用途 | 命令 |
 |---|---|
-| 单票 checklist | `python src/etf_daily/scripts/check_fair_path_band_signals.py --code SZ159502 --as-of 2026-08-20` |
-| **全池当日扫描（B123）** | `python src/etf_daily/scripts/scan_fair_path_band_signals.py --listing-dir "$PLOTLY_ROOT/20260821_from_listing" --as-of 2026-08-21 --entry-mode B123` |
-| 池级回测（研究） | `python src/etf_daily/scripts/backtest_fair_path_band_signals.py --listing-dir "$PLOTLY_ROOT/20260821_from_listing" --data-source html --entry-mode B123 --ablation` |
+| **全池当日扫描** | `etf-daily b1235 --listing-dir "$PLOTLY_ROOT/<日期>_from_listing" --as-of <YYYY-MM-DD>` |
+| 池级回测（研究） | `etf-daily b1235-backtest --listing-dir "$PLOTLY_ROOT/<日期>_from_listing"` |
 
-实现模块：`src/etf_daily/lib/fair_path_band_signals.py`
+- 扫描输出一份 CSV，逐列给出 B1 / B2 / B3 / B5 的读数和各自是否达成（B123 看前三项，`B1235达成` 为加 B5）。可选参数：`--deep-gap`、`--min-rr`、`--b3-mode`、`--min-listing-years`。
+- 回测按 B1 / B2 / B3 / B5 做逐条消融和阈值敏感性，默认样本内外切在 `--split-date 2022-01-01`，信号冷却 `--cooldown 10`，出场用 ATR 止损加 fig8 目标。这些默认值与 §9 的设定不同。
+- 以前文档里的 `check_fair_path_band_signals.py`、`scan_fair_path_band_signals.py`、`backtest_fair_path_band_signals.py` 已随研究代码移出仓库（提交 `64afdab`），不再可用。单票 checklist 目前没有独立命令，可直接调用 `fair_path_band_signals.evaluate_checklist_row`。
+
+实现模块：`src/etf_daily/lib/fair_path_band_signals.py`、`src/etf_daily/lib/b1235_backtest.py`
 
 ---
 
-## 9. 回测结果（20260821 池，OOS≥2025-01-01，研究修订）
+## 9. 回测结果（20260821 池，OOS≥2025-01-01，历史结果，当前不可复现）
 
-> 数据：HTML fig7 抽价（与报告同源）；出场：目标=fig10 path / 止损=−1 ATR / 最长 40 日；信号间隔≥5 日。  
-> 完整报告在当时的 `$PLOTLY_ROOT/20260821_fair_path_band_bt/report.md`，没有随本文迁入。
+> **状态：历史记录，不能复现。** 这些数字来自已移出仓库的 `backtest_fair_path_band_signals.py` 和当时的 `$PLOTLY_ROOT/20260821_fair_path_band_bt/report.md`，两者都不在仓库里。现有的 `etf-daily b1235-backtest` 默认参数不同（切分 2022-01-01、冷却 10 日、目标 fig8），重跑不会得到下表。
+>
+> 数据：HTML fig7 抽价（与报告同源）；出场：目标=fig10 path / 止损=−1 ATR / 最长 40 日；信号间隔≥5 日。
+
+**读这张表前先看四个限制：**
+
+1. **在 OOS 上挑变体。** 5 个变体都在同一段 OOS（≥2025-01-01）上比较，再推荐其中一个，这是用样本外数据做选择。`fair-path.md` §4 第 5 点说的挑选空间，在这里已经发生了。
+2. **没有基准和区间。** 没有同期无条件入场（或全池等权）的对照，没有置信区间。同日、同行情下各 ETF 的信号彼此相关，有效样本比 `n_trades` 小。B123（0.89%）和 B1235（0.90%）的差别没有意义。
+3. **TargetHit 偏高，且和 WinRate 对不上。** 出场代码（`b1235_backtest.simulate_exits`）以信号日 path 为目标，从入场当天起每天检查 `close ≥ 目标`，入场价是次日开盘。B3a 要求信号日收盘 ≥ 图10 path，目标价就是图10 path，这类信号入场当天就可能「命中目标」，收益可以是负的。所以 B123 的 TargetHit（48.0%）高于 WinRate（43.4%），TargetHit 不能读成「走到了目标」。
+4. **B12345 的 mean_ret 是负的**（−0.50%），样本只有 25 笔，原文「过严」不如说「没有证据」。
 
 ### 入场变体（默认 deep_gap=−15%，target=fig10，hold=40）
 
@@ -181,31 +205,25 @@ R:R     = Reward% / Risk%      （主观抄底希望 ≥ 2～3，再乘置信折
 |---|---:|---:|---:|---:|---|
 | baseline_touch | 251 | 30.3% | 0.33% | 23.9% | 仅触轨+B2，**偏弱** |
 | B12 | 344 | 34.3% | 0.24% | 33.7% | 缺 B3 止跌，仍偏弱 |
-| **B123** | **196** | **43.4%** | **0.89%** | **48.0%** | **推荐默认辅助买** |
+| **B123** | **196** | **43.4%** | **0.89%** | **48.0%** | 研究默认辅助买（见上方限制） |
 | B1235 | 190 | 42.6% | 0.90% | 47.4% | 加 R:R 过滤，样本略减 |
 | B12345 | 25 | 56.0% | −0.50% | 68.0% | 过严，样本过少 |
 
-B123 附加指标：FwdHit@20d **63.2%**；LeadRate（20 日内出现生产 BUY）**21.9%**。
+B123 附加指标：FwdHit@20d **63.2%**（原报告对它的定义没有保留，一般理解为入场后 20 日收益为正的比例，未核实）；LeadRate（20 日内出现生产 BUY）**21.9%**。
 
-### 规则调整建议（回测修订）
+### 规则调整建议（回测修订，仅为研究取向）
 
-1. **主买点用 B123**，不要单独用触轨（baseline_touch）。
+1. **研究默认用 B123**，不要单独用触轨（baseline_touch）。
 2. **B3 保留**；消融里 `reclaim_from_lo`（昨触下轨、今收回）mean_ret 更高但 n_trades 少，可作「高质量小样本」备选。
 3. **deep_gap**：默认 −15%；要更多信号试 −10%，要更深折价试 −20%。
 4. **B1 触轨**：可只用 fig10（略升 mean_ret，减噪声）。
 5. **B5/B4**：默认不加；B1235 与 B123 接近，B12345 样本太少。
 6. **出场**：目标 fig10 path + hold 40d；fig8/fig9 目标 TargetHit 低但 mean_ret 有时更高（路径更远）。
-7. **S1 减仓**：up 态近上轨后 5/10 日下跌比例仅 ~46%，**减仓信号不强**，宜作主观参考。
+7. **S1 减仓**：up 态近上轨后 5/10 日下跌比例仅 ~46%（20260821 池；§11 的 ~48% 是 20261019 池上的 5 日值，池和口径不同，不要互相对照），**减仓信号不强**，宜作主观参考。
 
-### 命令
+### 命令（已失效）
 
-```bash
-python src/etf_daily/scripts/backtest_fair_path_band_signals.py \
-  --listing-dir "$PLOTLY_ROOT/20260821_from_listing" \
-  --data-source html --as-of 2026-08-21 --train-cutoff 2025-01-01 \
-  --entry-mode B123 --ablation \
-  --out-dir "$PLOTLY_ROOT/20260821_fair_path_band_bt"
-```
+原命令用的 `backtest_fair_path_band_signals.py` 已不在仓库，这里不再保留。要重跑请用 §8 的 `etf-daily b1235-backtest`，并自己核对出场目标和切分日期。
 
 ---
 
@@ -227,7 +245,7 @@ python src/etf_daily/scripts/backtest_fair_path_band_signals.py \
 
 20261019 池上按预先写死的协议做了诊断和 A/B。对日常读图只改这几条：
 
-- B1/S1 继续用 expanding P95，不用 EWMA 轨。只触 EWMA 的日子，后 20 日收益更差。
+- B1/S1 继续用 expanding P95，不用 EWMA 轨（所以本文的「下轨 / 上轨」都指 P95 轨）。只触 EWMA 的日子，后 20 日收益更差。这是描述性对比：「两轨都触」的偏离更深，本来就更容易反弹，不能当作 EWMA 轨本身更差的因果证据，详见 [fair-path.md](fair-path.md) §6。
 - 图10、图11 的触轨对「当日收盘有没有参与拟合」敏感：换成事前一步残差后，图10 约 20%、图11 约 44% 的触轨日会翻转。短窗触轨只作提示。
 - `g > 0` 没有稳定的 20 日方向信息（各窗中位 lift 约 0）。B2 仍是跌势否决，不是加分项。
 - 不要为了「更符合肥尾」去掉 ATR 止损和路径目标、又没有组合级硬止损。定稿期上这样的出场，最差 5% 均值从约 −5.9% 掉到约 −19%。
