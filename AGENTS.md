@@ -10,4 +10,4 @@ Five canonical roles, each label string equal to its name: `needs-triage`, `need
 
 ### Domain docs
 
-Single-context: one `GLOSSARY.md` and `docs/adr/` at the repo root. See `docs/agents/domain.md`.
+Multi-context: root `GLOSSARY-MAP.md` points to each domain's glossary; root `GLOSSARY.md` is the rules7 买卖研究 glossary; decision records are in `docs/adr/`. See `docs/agents/domain.md`.
