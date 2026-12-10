@@ -22,7 +22,10 @@ import pandas as pd
 import py_mini_racer
 import requests
 from akshare.stock.cons import hk_js_decode
-from py_mini_racer.py_mini_racer import MiniRacerBaseException
+try:  # py-mini-racer <= 0.6
+    from py_mini_racer.py_mini_racer import MiniRacerBaseException
+except ModuleNotFoundError:  # mini-racer >= 0.7 (via akshare)
+    from py_mini_racer._exc import MiniRacerBaseException
 from requests.adapters import HTTPAdapter
 
 PROJECT_ROOT = next((p for p in Path(__file__).resolve().parents if (p / "pyproject.toml").is_file()), Path.cwd())
