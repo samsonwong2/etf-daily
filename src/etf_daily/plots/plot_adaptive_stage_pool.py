@@ -30,7 +30,6 @@ if str(_PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(_PROJECT_ROOT / "src"))
 
 from etf_daily.lib.adaptive_stage_common import (  # noqa: E402
-    COST_PER_SIDE,
     FIXED_HYBRID_RULES,
     MIN_TRAIN_BARS,
     METHOD_IMPL_VERSION,
@@ -580,6 +579,78 @@ def _need_frame_vs_anchor(
 _need_frame_vs_spx = _need_frame_vs_anchor
 
 
+def build_adaptive_title_note(
+    *,
+    method: str,
+    cfg: dict,
+    start_date: str,
+    end_date: str,
+    train_cutoff: str,
+    policy_meta: dict,
+    baseline_method: str,
+    baseline_diff: float,
+    reversal_note: str = "",
+    shallow_note: str = "",
+    provisional_note: str = "",
+) -> str:
+    """Title block shared by a full draw and the nightly incremental rewrite."""
+    method_params = cfg.get("method_params") or {}
+    confirm_bars = int(method_params.get("min_seg") or 10)
+    confirm_note = (
+        f"｜趋势自确认日（连续≥{confirm_bars}根）起上色" if confirm_bars > 1 else ""
+    )
+    ru = cfg["rules"]
+
+    def _rule_txt(st: str) -> str:
+        b, e = ru[st]["buy"], ru[st]["exit"]
+        if is_no_trade_rule(b, e):
+            return "不交易"
+        return f"{b} → {e}"
+
+    def _pct_txt(x: object) -> str:
+        try:
+            v = float(x)  # type: ignore[arg-type]
+        except (TypeError, ValueError):
+            return "n/a"
+        if not np.isfinite(v):
+            return "n/a"
+        return f"{v:+.1%}"
+
+    stp = policy_meta or {}
+    policy_note = (
+        f"<br><span style='font-size:11px;color:#333'>"
+        f"本票自训练策略=<b>{stp.get('policy_label') or stp.get('policy')}</b>"
+        f"（仅用本票 train 截止 {train_cutoff}：hold_up={_pct_txt(stp.get('train_hold_up'))}"
+        f" / BH={_pct_txt(stp.get('train_bh'))} / cash=0；"
+        f"图6净值对照 + 图7 K线 vs 公平路径(自有log趋势·滚动2年；≠图4公平年化)，不改生产 hold_up 买卖标记）"
+        f"</span>"
+    )
+    return (
+        f"<b>{method}</b> 自适应分段"
+        + (
+            " + 只做多（进上涨买 / 离上涨卖）"
+            if cfg.get("trade_mode") == TRADE_MODE_HOLD_UP
+            else " + 贝叶斯收缩规则"
+        )
+        + f"（{start_date}→{end_date}）"
+        f"{confirm_note}"
+        f"<br>涨：{_rule_txt('up')}｜跌：{_rule_txt('down')}｜盘：{_rule_txt('range')}"
+        f"{policy_note}"
+        f"<br><span style='font-size:11px;color:#666'>规则训练期截至 "
+        f"{cfg.get('train_end') or 'n/a'}（cutoff={cfg.get('train_cutoff')}），训练截止日之后；"
+        f"trade={cfg.get('trade_mode', TRADE_MODE_HOLD_UP)} · "
+        f"score={cfg.get('score_field', 'compound')} · k={cfg.get('prior_k', PRIOR_K)} · "
+        f"未扣手续费、价格不含分红"
+        f"｜baseline={baseline_method} · 分段差异={baseline_diff:.1%}"
+        f"｜提前标(≥6%不交易): V离↓ / X离↑ / ↑进涨 / ↓进跌"
+        f"｜ED告警=诊断层(soft_bear/peak8，不改买卖)"
+        f"｜RU恢复上涨=谓词诊断双通道(全池，不改买卖)"
+        f"{reversal_note}"
+        f"{shallow_note}"
+        f"{provisional_note}</span>"
+    )
+
+
 def oos_one(
     *,
     code: str,
@@ -603,6 +674,7 @@ def oos_one(
     rv20_bond_anchor: pd.Series | None = None,
     rv5_bond_anchor: pd.Series | None = None,
     fair_path_extra_trail_years: float | list[float] | tuple[float, ...] | str | None = None,
+    reversal_note: str = "",
 ) -> dict:
     method = cfg["method"]
     method_params = cfg.get("method_params") or {}
@@ -730,54 +802,18 @@ def oos_one(
         equity_anchor_label=need_anchor_label,
         ohlcv_full=ohlcv_work,
     )
-    ru = cfg["rules"]
-
-    def _rule_txt(st: str) -> str:
-        b, e = ru[st]["buy"], ru[st]["exit"]
-        if is_no_trade_rule(b, e):
-            return "不交易"
-        return f"{b} → {e}"
-
-    def _pct_txt(x: object) -> str:
-        try:
-            v = float(x)  # type: ignore[arg-type]
-        except (TypeError, ValueError):
-            return "n/a"
-        if not np.isfinite(v):
-            return "n/a"
-        return f"{v:+.1%}"
-
-    stp = policy_meta
-    policy_note = (
-        f"<br><span style='font-size:11px;color:#333'>"
-        f"本票自训练策略=<b>{stp.get('policy_label') or stp.get('policy')}</b>"
-        f"（仅用本票 train 截止 {train_cutoff}：hold_up={_pct_txt(stp.get('train_hold_up'))}"
-        f" / BH={_pct_txt(stp.get('train_bh'))} / cash=0；"
-        f"图6净值对照 + 图7 K线 vs 公平路径(自有log趋势·滚动2年；≠图4公平年化)，不改生产 hold_up 买卖标记）"
-        f"</span>"
-    )
-
-    title_note = (
-        f"<b>{method}</b> 自适应分段"
-        + (
-            " + 只做多（进上涨买 / 离上涨卖）"
-            if cfg.get("trade_mode") == TRADE_MODE_HOLD_UP
-            else " + 贝叶斯收缩规则"
-        )
-        + f"（{start_date}→{end_date}）"
-        f"<br>涨：{_rule_txt('up')}｜跌：{_rule_txt('down')}｜盘：{_rule_txt('range')}"
-        f"{policy_note}"
-        f"<br><span style='font-size:11px;color:#666'>规则训练期截至 "
-        f"{cfg.get('train_end') or 'n/a'}（cutoff={cfg.get('train_cutoff')}），本窗样本外；"
-        f"trade={cfg.get('trade_mode', TRADE_MODE_HOLD_UP)} · "
-        f"score={cfg.get('score_field', 'compound')} · k={cfg.get('prior_k', PRIOR_K)} · "
-        f"cost/side={COST_PER_SIDE}"
-        f"｜baseline={baseline_method} · 分段差异={baseline_diff:.1%}"
-        f"｜提前标(≥6%不交易): V离↓ / X离↑ / ↑进涨 / ↓进跌"
-        f"｜ED告警=诊断层(soft_bear/peak8，不改买卖)"
-        f"｜RU恢复上涨=谓词诊断双通道(全池，不改买卖)"
-        f"{shallow_note}"
-        f"{provisional_note}</span>"
+    title_note = build_adaptive_title_note(
+        method=method,
+        cfg=cfg,
+        start_date=start_date,
+        end_date=end_date,
+        train_cutoff=train_cutoff,
+        policy_meta=policy_meta,
+        baseline_method=baseline_method,
+        baseline_diff=baseline_diff,
+        reversal_note=reversal_note,
+        shallow_note=shallow_note,
+        provisional_note=provisional_note,
     )
     agg_marks = detect_early_regime_marks(px_w, regimes=px_w.regime.to_numpy())
     ed_marks = detect_early_down_marks(px_w, regimes=px_w.regime.to_numpy())
@@ -919,6 +955,7 @@ def oos_one(
     )
     cfg_path.write_text(json.dumps(cfg_out, ensure_ascii=False, indent=2), encoding="utf-8")
 
+    ru = cfg["rules"]
     return dict(
         code=code,
         name=name,
@@ -1167,6 +1204,47 @@ def _publish_train_cache(
     print(f"[cache] wrote shared train cache {shared_root} (n={n_shared})")
 
 
+REVERSAL_STALE_SESSIONS = 3
+
+
+def reversal_layer_note(oos: pd.DataFrame, rev: pd.DataFrame, end: str) -> str:
+    """Title clause when reversal labels lag ``end`` by more than 3 sessions.
+
+    Session count uses ``oos`` dates through ``end``, then weekdays after the
+    signal file. Prints a WARN and returns an empty string when the layer is current.
+    """
+    end_ts = pd.Timestamp(end).normalize()
+    rev_max: pd.Timestamp | None = None
+    if rev is not None and not rev.empty and "as_of" in rev.columns:
+        parsed = pd.to_datetime(rev["as_of"], errors="coerce").dropna()
+        if not parsed.empty:
+            rev_max = pd.Timestamp(parsed.max()).normalize()
+    if rev_max is None:
+        print(f"[WARN] reversal layer missing; page as_of={end_ts.date()}")
+        return "｜反转确认层缺失"
+    if rev_max >= end_ts:
+        return ""
+    days = pd.DatetimeIndex([])
+    if oos is not None and not oos.empty and "as_of" in oos.columns:
+        days = pd.DatetimeIndex(
+            pd.to_datetime(oos["as_of"], errors="coerce").dropna().dt.normalize().unique()
+        ).sort_values()
+    if len(days):
+        lag = int(((days > rev_max) & (days <= end_ts)).sum())
+        if days.max() < end_ts:
+            lag += len(pd.bdate_range(days.max(), end_ts, inclusive="right"))
+    else:
+        lag = int(len(pd.bdate_range(rev_max, end_ts, inclusive="left")))
+    if lag <= REVERSAL_STALE_SESSIONS:
+        return ""
+    shown = rev_max.strftime("%Y-%m-%d")
+    print(
+        f"[WARN] reversal layer as_of={shown} lags {end_ts.date()} "
+        f"by {lag} sessions (>{REVERSAL_STALE_SESSIONS})"
+    )
+    return f"｜反转确认层截至 {shown}"
+
+
 def prepare_adaptive_runtime(
     *,
     end: str,
@@ -1220,6 +1298,7 @@ def prepare_adaptive_runtime(
     pm = _load_pm()
     pm._init_qlib(None)
     oos, rev, evt = load_validation_csvs(val_dir)
+    reversal_note = reversal_layer_note(oos, rev, end)
     name_map = pm.name_map_from_oos(oos)
     live = None
     if live_snapshot is not None:
@@ -1509,6 +1588,7 @@ def prepare_adaptive_runtime(
         train_cutoff=train_cutoff,
         trade_mode=trade_mode,
         regime_mode=regime_mode,
+        reversal_note=reversal_note,
     )
 
 
@@ -1553,6 +1633,7 @@ def _oos_one_worker(code: str) -> tuple[str, dict | None, str | None]:
             rv20_bond_anchor=ctx["rv20_bond_anchor"],
             rv5_bond_anchor=ctx["rv5_bond_anchor"],
             fair_path_extra_trail_years=ctx["fair_path_extra_trail_years"],
+            reversal_note=ctx.get("reversal_note", ""),
         )
         return code, r, None
     except Exception as exc:  # noqa: BLE001
@@ -1642,6 +1723,7 @@ def _run_oos_batch(
                     rv20_bond_anchor=ctx["rv20_bond_anchor"],
                     rv5_bond_anchor=ctx["rv5_bond_anchor"],
                     fair_path_extra_trail_years=ctx["fair_path_extra_trail_years"],
+                    reversal_note=ctx.get("reversal_note", ""),
                 )
                 rows.append(r)
                 print(

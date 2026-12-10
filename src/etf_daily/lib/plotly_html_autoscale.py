@@ -602,6 +602,7 @@ def write_adaptive_html(
     *,
     include_plotlyjs: str = "cdn",
     rails_stamp: str | None = None,
+    schema_stamp: str | None = None,
 ) -> None:
     """Write Plotly figure HTML with date-window toolbar and X-zoom Y-autoscale.
 
@@ -616,13 +617,19 @@ def write_adaptive_html(
         post_script=Y_AUTOSCALE_ON_X_ZOOM_JS,
         config={"scrollZoom": False, "displaylogo": False},
     )
+    comments: list[str] = []
     if rails_stamp:
         html = re.sub(r"<!--\s*fair-path-rails:[0-9a-f]+\s*-->\s*", "", html)
-        comment = f"<!-- {rails_stamp} -->"
+        comments.append(f"<!-- {rails_stamp} -->")
+    if schema_stamp:
+        html = re.sub(r"<!--\s*page-schema:[0-9a-f]+\s*-->\s*", "", html)
+        comments.append(f"<!-- {schema_stamp} -->")
+    if comments:
+        block = "\n".join(comments)
         if "</body>" in html:
-            html = html.replace("</body>", comment + "\n</body>", 1)
+            html = html.replace("</body>", block + "\n</body>", 1)
         else:
-            html = html.rstrip() + "\n" + comment + "\n"
+            html = html.rstrip() + "\n" + block + "\n"
     Path(path).write_text(html, encoding="utf-8")
 
 

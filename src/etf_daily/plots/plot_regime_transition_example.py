@@ -261,9 +261,8 @@ def _add_symmetric_rail_traces(
     ly = lo.to_numpy(dtype=float)
     if kind == "p95":
         q_txt = "因果P95"
-        pct_txt = f" +{asof:.1%}" if np.isfinite(asof) else ""
-        name_up = f"上轨{tag}{pct_txt} ({q_txt})"
-        name_dn = f"下轨{tag}{pct_txt.replace('+', '-', 1) if pct_txt else ''} ({q_txt})"
+        name_up = p95_rail_legend_name(tag, asof, upper=True)
+        name_dn = p95_rail_legend_name(tag, asof, upper=False)
         asof_lab = f"+{asof:.1%}" if np.isfinite(asof) else ""
         hover_up = [
             f"%{{x|%Y-%m-%d}}<br>上轨({asof_lab} {q_txt}·asof)=%{{y:.4f}}<extra></extra>"
@@ -298,9 +297,8 @@ def _add_symmetric_rail_traces(
             col=1,
         )
         return
-    asof_leg = f" +{asof:.1%}(当日)" if np.isfinite(asof) else ""
-    name_up = f"上轨{tag} EWMA残差轨{asof_leg}"
-    name_dn = f"下轨{tag} EWMA残差轨{asof_leg.replace('+', '-', 1) if asof_leg else ''}"
+    name_up = ewma_rail_legend_name(tag, asof, upper=True)
+    name_dn = ewma_rail_legend_name(tag, asof, upper=False)
     cd_up: list[str] = []
     cd_dn: list[str] = []
     for i, pv in enumerate(daily_pct):
@@ -446,6 +444,54 @@ def _trailing_log_g_last(g_aligned: pd.Series, fallback: float) -> float:
     return float(finite[-1]) if len(finite) else float(fallback)
 
 
+def fair_path_hover_label(hz: str) -> str:
+    """Path hover label with no end-of-series g, so old bars stay valid."""
+    return f"公平路径(自有log趋势·{hz}, 诊断)"
+
+
+def fair_path_legend_name(
+    trail_years: float,
+    *,
+    own_g: float,
+    peer_gs: list[tuple[float, float]] | None = None,
+    window_cum: float = float("nan"),
+    n_bars: int = 0,
+    real_g: float = float("nan"),
+    erp_ann: float = float("nan"),
+) -> str:
+    """Legend name for one fair-path trace. Numbers are the last bar only."""
+    hz = _trail_horizon_label(float(trail_years))
+    g0 = float(own_g) if np.isfinite(own_g) else float(erp_ann)
+    name = f"公平路径(自有log趋势·{hz} 年化外推g≈{g0:.1%}"
+    for py, pg in peer_gs or []:
+        gp = float(pg) if np.isfinite(pg) else float(erp_ann)
+        name += f"｜{_trail_horizon_label(float(py))} 年化外推g≈{gp:.1%}"
+    if np.isfinite(window_cum):
+        name += f"｜窗口{float(window_cum):+.1%}"
+    short_note = _short_window_note(int(n_bars), float(trail_years))
+    if short_note:
+        name += f"｜{short_note}"
+    if np.isfinite(real_g):
+        name += f"｜实现CAGR≈{float(real_g):.1%}"
+    return name + ", 诊断)"
+
+
+def p95_rail_legend_name(tag: str, asof: float, *, upper: bool) -> str:
+    pct = ""
+    if np.isfinite(asof):
+        pct = f" +{asof:.1%}" if upper else f" -{asof:.1%}"
+    side = "上轨" if upper else "下轨"
+    return f"{side}{tag}{pct} (因果P95)"
+
+
+def ewma_rail_legend_name(tag: str, asof: float, *, upper: bool) -> str:
+    leg = ""
+    if np.isfinite(asof):
+        leg = f" +{asof:.1%}(当日)" if upper else f" -{asof:.1%}(当日)"
+    side = "上轨" if upper else "下轨"
+    return f"{side}{tag} EWMA残差轨{leg}"
+
+
 def _add_own_log_trail_kline_row(
     fig: go.Figure,
     df: pd.DataFrame,
@@ -537,16 +583,6 @@ def _add_own_log_trail_kline_row(
     ):
         peers.append((float(dual_peer_years), dual_peer_g))
 
-    path_name = f"公平路径(自有log趋势·{hz} 年化外推g≈{own_g:.1%}"
-    for py, pg in peers:
-        path_name += (
-            f"｜{_trail_horizon_label(py)} 年化外推g≈"
-            f"{_trailing_log_g_last(pg, float(erp_ann)):.1%}"
-        )
-    # Hover must not reuse as-of 实现CAGR / window return inside path_name —
-    # those numbers are end-of-series only.
-    hover_path_label = path_name + ", 诊断)"
-
     hover_need: list[str] = []
     peer_cols = [
         (py, pg.to_numpy(dtype=float))
@@ -563,14 +599,20 @@ def _add_own_log_trail_kline_row(
     cum_aln = _to_plot(_window_cum_return(close_fit, float(trail_years)))
     cum_arr = cum_aln.to_numpy(dtype=float)
     finite_cum = cum_arr[np.isfinite(cum_arr)]
-    if finite_cum.size:
-        path_name += f"｜窗口{float(finite_cum[-1]):+.1%}"
-    short_note = _short_window_note(len(close_fit), float(trail_years))
-    if short_note:
-        path_name += f"｜{short_note}"
-    if show_realized and np.isfinite(real_g):
-        path_name += f"｜实现CAGR≈{real_g:.1%}"
-    path_name += ", 诊断)"
+    window_cum = float(finite_cum[-1]) if finite_cum.size else float("nan")
+    # Hover line 1 stays free of end-of-series g / window / realized CAGR.
+    hover_label = fair_path_hover_label(hz)
+    path_name = fair_path_legend_name(
+        float(trail_years),
+        own_g=float(own_g),
+        peer_gs=[
+            (float(py), _trailing_log_g_last(pg, float(erp_ann))) for py, pg in peers
+        ],
+        window_cum=window_cum,
+        n_bars=len(close_fit),
+        real_g=float(real_g) if show_realized else float("nan"),
+        erp_ann=float(erp_ann),
+    )
 
     min_rail = rail_min_bars(float(trail_years))
     pct_signed = _to_plot(
@@ -619,7 +661,7 @@ def _add_own_log_trail_kline_row(
         )
         hover_need.append(
             f"日期={pd.Timestamp(d).date()}<br>"
-            f"{hover_path_label}={pv:.4f}<br>"
+            f"{hover_label}={pv:.4f}<br>"
             f"当日路径年化外推({hz})={_fmt_vol(rn)}{win_txt}{real_txt}{pct_txt}{gap_txt}{dual_txt}{extra}"
         )
     fig.add_trace(
@@ -981,6 +1023,44 @@ def _price_lookup(ohlcv: pd.DataFrame) -> pd.DataFrame:
     return out.set_index("as_of")[["$high", "$low", "$close"]]
 
 
+def candle_hover_text(
+    *,
+    date_s: str,
+    open_: object,
+    high: object,
+    low: object,
+    close: object,
+    pct: float | None,
+    extreme: bool = False,
+    trend_state: str = "",
+    trend_dist: object = None,
+    trend_ma: object = None,
+) -> str:
+    """One candlestick hover cell. Shared by the full build and the nightly append."""
+    pct_s = "N/A" if pct is None else f"{pct:.2f}"
+    lines = [
+        f"日期={date_s}",
+        f"open={_fmt_px(open_)}",
+        f"high={_fmt_px(high)}",
+        f"low={_fmt_px(low)}",
+        f"close={_fmt_px(close)}",
+        f"pct_chg={pct_s}",
+    ]
+    if extreme:
+        lines.append("极端跌幅标注（视觉层，非交易信号）")
+        lines.append("回测参考：未触发红三角的极端大跌，")
+        lines.append("20日反弹概率约70~79%，勿当看跌信号")
+    if trend_state and trend_state.lower() != "nan":
+        dist_t = (
+            "N/A"
+            if trend_dist is None or pd.isna(trend_dist)
+            else f"{float(trend_dist):+.2f}%"
+        )
+        lines.append(f"MA20={_fmt_px(trend_ma)}（距{dist_t}）")
+        lines.append(f"趋势={_trend_label_zh(trend_state)}（状态≠预测）")
+    return "<br>".join(lines)
+
+
 def enrich_candle_hover_with_pct_chg(
     fig: go.Figure,
     ohlcv: pd.DataFrame,
@@ -1029,19 +1109,9 @@ def enrich_candle_hover_with_pct_chg(
                 raw = by_date.loc[key, "$pct_change"]
                 if not pd.isna(raw):
                     pct = float(raw)
-            pct_s = "N/A" if pct is None else f"{pct:.2f}"
-            lines = [
-                f"日期={date_s}",
-                f"open={_fmt_px(o)}",
-                f"high={_fmt_px(h)}",
-                f"low={_fmt_px(lo)}",
-                f"close={_fmt_px(c)}",
-                f"pct_chg={pct_s}",
-            ]
-            if extreme_dates is not None and key in extreme_dates:
-                lines.append("极端跌幅标注（视觉层，非交易信号）")
-                lines.append("回测参考：未触发红三角的极端大跌，")
-                lines.append("20日反弹概率约70~79%，勿当看跌信号")
+            t_state = ""
+            t_dist = None
+            t_ma = None
             if trend_by_date is not None and key in trend_by_date.index:
                 trow = trend_by_date.loc[key]
                 if isinstance(trow, pd.DataFrame):
@@ -1049,15 +1119,20 @@ def enrich_candle_hover_with_pct_chg(
                 t_dist = trow.get("dist_pct")
                 t_ma = trow.get("ma20")
                 t_state = str(trow.get("state") or "")
-                if t_state and t_state.lower() != "nan":
-                    dist_t = (
-                        "N/A"
-                        if t_dist is None or pd.isna(t_dist)
-                        else f"{float(t_dist):+.2f}%"
-                    )
-                    lines.append(f"MA20={_fmt_px(t_ma)}（距{dist_t}）")
-                    lines.append(f"趋势={_trend_label_zh(t_state)}（状态≠预测）")
-            texts.append("<br>".join(lines))
+            texts.append(
+                candle_hover_text(
+                    date_s=date_s,
+                    open_=o,
+                    high=h,
+                    low=lo,
+                    close=c,
+                    pct=pct,
+                    extreme=extreme_dates is not None and key in extreme_dates,
+                    trend_state=t_state,
+                    trend_dist=t_dist,
+                    trend_ma=t_ma,
+                )
+            )
         tr.text = texts
         tr.hoverinfo = "text"
         tr.hovertext = texts
@@ -1072,6 +1147,32 @@ def _fmt_px(v: object) -> str:
         return f"{float(v):.4f}"
     except (TypeError, ValueError):
         return "N/A"
+
+
+def regime_overlay_title_html(
+    *,
+    title: str,
+    n_switch: int,
+    n_early: int,
+    n_final: int,
+    n_cluster: int = 0,
+    n_extreme: int = 0,
+    n_normal: int = 0,
+    n_calm: int = 0,
+) -> str:
+    """Price-panel title. Background bands are up/down/range plus ED/RU, not vol clusters."""
+    return (
+        f"{title}<br>"
+        f"<span style='font-size:12px;color:#555'>"
+        f"三角=当日可观察分位切换（默认仅观察：只标上行/下行；"
+        f"偏买/偏卖须 lockbox 门控通过后才标注，无未来数据）；"
+        f"<br>浅色空心菱形=T+3早期确认日；深色空心菱形=T+10最终确认日"
+        f"（标记在确认日而非拐点日，依赖未来post_ret，非买卖单）。"
+        f"<br>切换点={n_switch}，早期确认={n_early}，最终确认={n_final}，"
+        f"聚集日={n_cluster}，极端聚集日={n_extreme}，"
+        f"正常日={n_normal}，平稳日={n_calm}"
+        f"</span>"
+    )
 
 
 def annotate_regime_overlays(
@@ -1255,19 +1356,15 @@ def annotate_regime_overlays(
 
     fig.update_layout(
         title=dict(
-            text=(
-                f"{title}<br>"
-                f"<span style='font-size:12px;color:#555'>"
-                f"三角=当日可观察分位切换（默认仅观察：只标上行/下行；"
-                f"偏买/偏卖须 lockbox 门控通过后才标注，无未来数据）；"
-                f"<br>浅色空心菱形=T+3早期确认日；深色空心菱形=T+10最终确认日"
-                f"（标记在确认日而非拐点日，依赖未来post_ret，非买卖单）。"
-                f"<br>背景色带=波动率聚集环境（rv5 相对近120日历史分位；"
-                f"≥70%聚集、≥90%极端聚集；平稳/正常不着色；无未来数据）。"
-                f"<br>切换点={n_switch}，早期确认={n_early}，最终确认={n_final}，"
-                f"聚集日={n_cluster}，极端聚集日={n_extreme}，"
-                f"正常日={n_normal}，平稳日={n_calm}"
-                f"</span>"
+            text=regime_overlay_title_html(
+                title=title,
+                n_switch=n_switch,
+                n_early=n_early,
+                n_final=n_final,
+                n_cluster=n_cluster,
+                n_extreme=n_extreme,
+                n_normal=n_normal,
+                n_calm=n_calm,
             ),
             x=0.01,
             xanchor="left",
@@ -2496,6 +2593,9 @@ def build_candle_volume_vol_figure(
         erp_path_rows_extra = []
     erp_txt = f"{float(erp_ann):.1%}"
     anchor_label = str(equity_anchor_label or EQUITY_ANCHOR_LABEL)
+    if anchor_label == EQUITY_ANCHOR_LABEL:
+        # The series is the ETF (SH510300), and 4.3% is a rounded calendar ERP.
+        anchor_label = f"{anchor_label}ETF"
 
     fig = make_subplots(
         rows=n_rows,
@@ -2669,7 +2769,7 @@ def build_candle_volume_vol_figure(
                         f"公平{bars}日={_fmt_vol(p)}<br>"
                         f"已实现{bars}日={_fmt_vol(rr)}<br>"
                         f"差额=已实现−公平{bars}日={_fmt_vol(g)}<br>"
-                        f"公式={erp_txt}×{vol_tag}/{vol_tag}_{anchor_label}（实现波动）"
+                        f"公式={erp_txt}（日历年化）×{vol_tag}/{vol_tag}_{anchor_label}（实现波动）"
                     )
                     for d, a, p, rr, g in zip(
                         nf["as_of"], r_ann_row, r_need, r_real, gap
@@ -2695,7 +2795,7 @@ def build_candle_volume_vol_figure(
                         x=[x0, x1],
                         y=[float(erp_ann), float(erp_ann)],
                         mode="lines",
-                        name=f"{anchor_label}公平 {erp_txt}",
+                        name=f"{anchor_label}公平 {erp_txt}（日历年化）",
                         line=dict(color="#636363", width=1.2, dash="dash"),
                         hoverinfo="skip",
                         showlegend=show_leg,

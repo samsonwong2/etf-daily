@@ -1911,7 +1911,7 @@ def test_build_candle_volume_vol_figure_optional_need_row():
     assert not np.allclose(up_y[both], ewma_y[both])
     names = {getattr(tr, "name", None) for tr in fig5.data}
     assert "公平年化收益" in names
-    assert f"{EQUITY_ANCHOR_LABEL}公平 {ANCHOR_ERP_ANN:.1%}" in names
+    assert f"{EQUITY_ANCHOR_LABEL}ETF公平 {ANCHOR_ERP_ANN:.1%}（日历年化）" in names
     assert "20日差额(实现−公平)" not in names
     assert "5日差额(实现−公平)" not in names
     assert fig5.layout.height == 1520

@@ -124,7 +124,7 @@ def segments(regime: np.ndarray, dates: np.ndarray, close: np.ndarray) -> pd.Dat
 
 TRUTH_VERSION = "retro_full+causal_confirmed_v1"
 # Bump when METHOD label logic changes (invalidates adaptive config cache).
-METHOD_IMPL_VERSION = "strict_vrev_nearstack_v1"
+METHOD_IMPL_VERSION = "strict_vrev_nearstack_v2"
 # Visual-only early marks: ±move from episode peak/trough (does not change labels/trades).
 EARLY_REGIME_MOVE = 0.06
 # When retrospective truth is almost all-range (short listing / no swings),
@@ -1793,6 +1793,65 @@ def _apply_title_top_margin(
     return fig
 
 
+def _shape_identity(shape: Any) -> tuple[str, ...]:
+    raw = shape if isinstance(shape, dict) else shape.to_plotly_json()
+    line = raw.get("line") or {}
+    if not isinstance(line, dict):
+        line = line.to_plotly_json() if hasattr(line, "to_plotly_json") else {}
+    return (
+        str(raw.get("type") or "rect"),
+        str(raw.get("x0")),
+        str(raw.get("x1")),
+        str(raw.get("y0")),
+        str(raw.get("y1")),
+        str(raw.get("fillcolor") or ""),
+        str(line.get("color") or ""),
+        str(line.get("dash") or ""),
+    )
+
+
+def _unique_shapes(shapes: list[Any]) -> list[Any]:
+    """Drop repeated regime bands. Shared x-axes otherwise keep every copy."""
+    out: list[Any] = []
+    seen: set[tuple[str, ...]] = set()
+    for shape in shapes:
+        key = _shape_identity(shape)
+        if key in seen:
+            continue
+        seen.add(key)
+        out.append(shape if isinstance(shape, dict) else shape.to_plotly_json())
+    return out
+
+
+def adaptive_book_title_html(
+    *,
+    title_note: str,
+    stats: dict,
+    seg_df: pd.DataFrame,
+    open_mtm: dict | None,
+) -> str:
+    """Stats and segment list under the price-panel title."""
+    seg_txt = " | ".join(
+        f"{r.regime} {str(r.start)[:10]}~{str(r.end)[:10]} {r.ret:+.1%}"
+        for _, r in seg_df.iterrows()
+    )
+    win_s = f"{stats['win']:.0%}" if stats["win"] == stats["win"] else "n/a"
+    open_note = ""
+    if open_mtm:
+        open_note = (
+            f"｜窗口截止仍持仓（自{open_mtm['entry_date']}，"
+            f"浮盈{open_mtm['unrealized']:+.1%}，非卖点）"
+        )
+    seg_line = f"段内收盘涨幅（不是交易收益）：{seg_txt}" if seg_txt else ""
+    return (
+        f"<br><span style='font-size:12px;color:#333'>"
+        f"{title_note}"
+        f"<br>已平仓口径（含未平仓按收盘盯市）{stats['compound']:+.1%}｜买入持有 {stats['bh']:+.1%}｜"
+        f"edge {stats['edge']:+.1%}｜已平仓笔数 n={stats['n']} 胜率 {win_s}{open_note}"
+        f"<br><span style='font-size:11px;color:#555'>{seg_line}</span></span>"
+    )
+
+
 def annotate_figure(
     *,
     fig: go.Figure,
@@ -1842,7 +1901,7 @@ def annotate_figure(
         )
         for _, srow in seg_df.iterrows()
     ]
-    fig.update_layout(shapes=shapes)
+    fig.update_layout(shapes=_unique_shapes(list(shapes)))
     for name, color in (
         ("上涨态", "rgba(18,161,80,0.55)"),
         ("下跌态", "rgba(214,39,40,0.55)"),
@@ -2071,7 +2130,7 @@ def annotate_figure(
             ),
         }
         # Keep existing regime shapes; append ED run bands then restore via layout shapes.
-        shapes = list(fig.layout.shapes) if fig.layout.shapes else []
+        shapes = _unique_shapes(list(fig.layout.shapes) if fig.layout.shapes else [])
         for m in early_down_marks:
             d0 = str(m.get("date") or "")
             d1 = str(m.get("end") or d0)
@@ -2094,7 +2153,7 @@ def annotate_figure(
                     layer="below",
                 )
             )
-        fig.update_layout(shapes=shapes)
+        fig.update_layout(shapes=_unique_shapes(list(shapes)))
 
         by_kind_ed: dict[str, list[dict]] = {}
         for m in early_down_marks:
@@ -2155,7 +2214,7 @@ def annotate_figure(
                 band="rgba(26,188,156,0.12)",
             ),
         }
-        shapes = list(fig.layout.shapes) if fig.layout.shapes else []
+        shapes = _unique_shapes(list(fig.layout.shapes) if fig.layout.shapes else [])
         for m in recovery_up_marks:
             d0 = str(m.get("date") or "")
             d1 = str(m.get("end") or d0)
@@ -2178,7 +2237,7 @@ def annotate_figure(
                     layer="below",
                 )
             )
-        fig.update_layout(shapes=shapes)
+        fig.update_layout(shapes=_unique_shapes(list(shapes)))
 
         by_kind_ru: dict[str, list[dict]] = {}
         for m in recovery_up_marks:
@@ -2230,22 +2289,8 @@ def annotate_figure(
             )
 
     old = fig.layout.title.text if fig.layout.title else ""
-    seg_txt = " | ".join(
-        f"{r.regime} {str(r.start)[5:]}~{str(r.end)[5:]} {r.ret:+.0%}" for _, r in seg_df.iterrows()
-    )
-    win_s = f"{stats['win']:.0%}" if stats["win"] == stats["win"] else "n/a"
-    open_note = ""
-    if open_mtm:
-        open_note = (
-            f"｜窗口截止仍持仓（自{open_mtm['entry_date']}，"
-            f"浮盈{open_mtm['unrealized']:+.1%}，非卖点）"
-        )
-    note = (
-        f"<br><span style='font-size:12px;color:#333'>"
-        f"{title_note}"
-        f"<br>已平仓口径（含未平仓按收盘盯市）{stats['compound']:+.1%}｜持有 {stats['bh']:+.1%}｜"
-        f"edge {stats['edge']:+.1%}｜已平仓笔数 n={stats['n']} 胜率 {win_s}{open_note}"
-        f"<br><span style='font-size:11px;color:#555'>{seg_txt}</span></span>"
+    note = adaptive_book_title_html(
+        title_note=title_note, stats=stats, seg_df=seg_df, open_mtm=open_mtm
     )
     fig.update_layout(title=dict(text=(old or "") + note))
     return _apply_title_top_margin(fig)

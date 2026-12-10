@@ -28,8 +28,8 @@ scripts/link_decision_packs.sh /path/to/decision_packs
 etf-daily etl
 etf-daily pool
 etf-daily cluster-review
-etf-daily regime --skip-rebuild --skip-html
-etf-daily listing --as-of 2026-12-01
+etf-daily regime --skip-html
+etf-daily listing --as-of 2026-12-1
 etf-daily hrp --as-of 2026-12-01
 etf-daily hrp --dist-t 0.8 --as-of 2026-12-01
 etf-daily rules7 --listing-dir "$PLOTLY_ROOT/2026120_from_listing"
@@ -37,7 +37,9 @@ etf-daily forward --listing-dir "$PLOTLY_ROOT/20261109_from_listing"
 etf-daily forward-page --listing-dir "$PLOTLY_ROOT/20261109_from_listing"
 ```
 
-`listing` 默认增量，只补上一份目录之后的一根新 K 线。缺了不止一个交易日时，该代码整页重画。图 12 默认打开，`FIG12=0` 可关。
+`regime --skip-html` 更新信号分片并重算反转标签，不画 regime 自己的 HTML。`listing` 读这份反转标签。`--skip-rebuild` 会让反转层停在旧文件，不要和画页面一起用。
+
+`listing` 默认增量，只补上一份目录之后的一根新 K 线。缺了不止一个交易日时，该代码整页重画。页面文字、悬停、图例或状态标签的版本变了，该代码也会整页重画一次，之后的晚上再回到增量。趋势要连续够根数，才从确认日起上色。图 12 默认打开，`FIG12=0` 可关。
 
 `rules7` 同时写当日目录里的 `rules7_trade_report_{YYYYMMDD}.md`。上海时间 15:00 前、并且 as-of 就是今天时，文件名带启动时刻，例如 `rules7_trade_report_20261105_1030.md`。日报不推断持仓。每个 P95 买点单独计一笔，持有期内再出的买点也算，统计用上市以来的全部已平仓。今天的买点在「今日 P95 买点」。最近 20 个交易日的信号另成一表，标出待成交、持有中、明日到期、明日止损或已止损，只有实际买过的才适用。还有「P90 观察档」和「明日情景」：情景里的买入覆盖全部适用 ETF。当天全池 P95 买点占比不到 5% 时，这些买点降到「单独出现」，不占簇位；5% 到 8% 标「一般」，不低于 8% 标「集中」。`--breadth-filter off` 关掉过滤。信号账本默认写在当日目录上一级的 `rules7_signal_ledger.csv`，`--no-ledger` 不写。
 
@@ -53,7 +55,7 @@ etf-daily forward-page --listing-dir "$PLOTLY_ROOT/20261109_from_listing"
 etf-daily regime --skip-html --intraday
 etf-daily listing --intraday
 etf-daily hrp --dist-t 0.8
-etf-daily rules7 --listing-dir "$PLOTLY_ROOT/202612_from_listing"
+etf-daily rules7 --listing-dir "$PLOTLY_ROOT/2026121_from_listing"
 ```
 
 按这个顺序。`listing` 和收盘一样读 `$PLOTLY_ROOT/_train_cache`，不用先跑 `adaptive --intraday`。

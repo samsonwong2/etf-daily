@@ -384,6 +384,133 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 _PARALLEL_LISTING_CTX: dict[str, Any] | None = None
 
 
+def _newday_switch_row(
+    oos: pd.DataFrame,
+    rev: pd.DataFrame,
+    evt: pd.DataFrame,
+    code: str,
+    end_date: str,
+    start_date: str,
+) -> pd.Series | None:
+    """Overlay row for a same-day quantile switch, or None."""
+    from etf_daily.lib.regime_transition_plot import build_overlay_frame
+
+    try:
+        overlay = build_overlay_frame(
+            oos,
+            rev,
+            evt,
+            code=code,
+            start_date=start_date,
+            end_date=end_date,
+        )
+    except (ValueError, KeyError):
+        return None
+    if overlay.empty or "quantile_switch" not in overlay.columns:
+        return None
+    end = pd.Timestamp(end_date).normalize()
+    hit = overlay[pd.to_datetime(overlay["as_of"]).dt.normalize().eq(end)]
+    hit = hit[hit["quantile_switch"].fillna(False).astype(bool)]
+    if hit.empty:
+        return None
+    return hit.iloc[-1]
+
+
+def compose_listing_title(
+    *,
+    name: str,
+    code: str,
+    close: pd.Series,
+    start_date: str,
+    end_date: str,
+    cfg: dict,
+    book: dict,
+    reversal_note: str = "",
+    provisional_note: str = "",
+    oos: pd.DataFrame | None = None,
+    rev: pd.DataFrame | None = None,
+    evt: pd.DataFrame | None = None,
+) -> str:
+    """Full page title from the same pieces a full draw writes."""
+    from etf_daily.lib.adaptive_stage_common import adaptive_book_title_html
+    from etf_daily.lib.regime_transition_plot import (
+        VOL_REGIME_CALM,
+        VOL_REGIME_CLUSTER,
+        VOL_REGIME_EXTREME,
+        VOL_REGIME_NORMAL,
+        build_confirmation_marker_frame,
+        build_overlay_frame,
+        compute_volatility_regime_frame,
+    )
+    from etf_daily.plots.plot_adaptive_stage_pool import build_adaptive_title_note
+    from etf_daily.plots.plot_regime_transition_example import (
+        regime_overlay_title_html,
+        trend_note_html,
+        trend_state_summary,
+    )
+
+    n_switch = n_early = n_final = 0
+    if oos is not None and rev is not None and evt is not None:
+        try:
+            overlay = build_overlay_frame(
+                oos, rev, evt, code=code, start_date=start_date, end_date=end_date
+            )
+            if "quantile_switch" in overlay.columns:
+                n_switch = int(overlay["quantile_switch"].fillna(False).astype(bool).sum())
+            confirm = build_confirmation_marker_frame(overlay)
+            if not confirm.empty and "confirm_stage" in confirm.columns:
+                n_early = int(confirm["confirm_stage"].eq("early").sum())
+                n_final = int(confirm["confirm_stage"].eq("final").sum())
+        except (ValueError, KeyError):
+            pass
+    n_cluster = n_extreme = n_calm = n_normal = 0
+    try:
+        vol = compute_volatility_regime_frame(close)
+        if not vol.empty and "vol_regime" in vol.columns:
+            n_cluster = int((vol["vol_regime"] == VOL_REGIME_CLUSTER).sum())
+            n_extreme = int((vol["vol_regime"] == VOL_REGIME_EXTREME).sum())
+            n_calm = int((vol["vol_regime"] == VOL_REGIME_CALM).sum())
+            n_normal = int((vol["vol_regime"] == VOL_REGIME_NORMAL).sum())
+    except (ValueError, KeyError):
+        pass
+    trend = trend_note_html(trend_state_summary(close, pd.Timestamp(end_date)))
+    head = regime_overlay_title_html(
+        title=f"{name}({code}) 分位切换与反转验证{provisional_note}{trend}",
+        n_switch=n_switch,
+        n_early=n_early,
+        n_final=n_final,
+        n_cluster=n_cluster,
+        n_extreme=n_extreme,
+        n_normal=n_normal,
+        n_calm=n_calm,
+    )
+    stats = book.get("stats") or {
+        "compound": book.get("compound"),
+        "bh": book.get("bh"),
+        "edge": book.get("edge"),
+        "n": book.get("n_closed"),
+        "win": book.get("win"),
+    }
+    note = build_adaptive_title_note(
+        method=str(book.get("method") or cfg.get("method")),
+        cfg=cfg,
+        start_date=start_date,
+        end_date=end_date,
+        train_cutoff=str(cfg.get("train_cutoff") or start_date),
+        policy_meta=cfg.get("self_train_policy") or {},
+        baseline_method=str(book.get("baseline_method") or cfg.get("method")),
+        baseline_diff=float(book.get("baseline_regime_diff") or 0.0),
+        reversal_note=reversal_note,
+        provisional_note=provisional_note,
+    )
+    return head + adaptive_book_title_html(
+        title_note=note,
+        stats=stats,
+        seg_df=book.get("seg_df") if isinstance(book.get("seg_df"), pd.DataFrame) else pd.DataFrame(),
+        open_mtm=book.get("open_mtm"),
+    )
+
+
 def _newday_switch_side(oos: pd.DataFrame, code: str, end_date: str) -> str | None:
     """Quantile-switch side for (code, end_date) from validation signals."""
     if oos is None or oos.empty or "quantile_switch" not in oos.columns:
@@ -452,6 +579,7 @@ def _newday_diamonds(rev: pd.DataFrame, code: str, end_date: str) -> list[dict[s
         out.append(
             dict(
                 reversal_marker=str(row.get("reversal_marker") or ""),
+                row=row,
                 hover=(
                     f"确认日={end_date}<br>拐点日={pd.Timestamp(row['origin_as_of']).date()}"
                     f"<br>验证={row.get('reversal_label')}<br>post={post_s}"
@@ -530,6 +658,34 @@ def _process_one_listing_code(
             enable_shallow_up_trade=bool(rt["enable_shallow_up_trade"]),
             name=name,
         )
+        title_text = None
+        switch_row = None
+        try:
+            work = ohlcv if "datetime" in ohlcv.columns else ohlcv.reset_index()
+            if "datetime" not in work.columns and "index" in work.columns:
+                work = work.rename(columns={"index": "datetime"})
+            close = pd.to_numeric(
+                work.set_index(pd.to_datetime(work["datetime"]))["$close"],
+                errors="coerce",
+            )
+            title_text = compose_listing_title(
+                name=name,
+                code=code,
+                close=close,
+                start_date=plot_start,
+                end_date=end_date,
+                cfg=cfg,
+                book=book,
+                reversal_note=str(rt.get("reversal_note") or ""),
+                oos=rt["oos"],
+                rev=rt["rev"],
+                evt=rt["evt"],
+            )
+            switch_row = _newday_switch_row(
+                rt["oos"], rt["rev"], rt["evt"], code, end_date, plot_start
+            )
+        except Exception as exc:  # noqa: BLE001
+            print(f"[title-skip] {code}: {exc}")
         html_out, reason = try_incremental_html(
             code=code,
             prev_dir=prev_listing,
@@ -560,6 +716,8 @@ def _process_one_listing_code(
             ),
             nav_last=book.get("nav_last"),
             seg_df=book.get("seg_df"),
+            switch_row=switch_row,
+            title_text=title_text,
         )
         if html_out is not None and reason in {"ok", "same"}:
             used_incr = True
@@ -570,6 +728,8 @@ def _process_one_listing_code(
             summary_row.pop("ed_marks", None)
             summary_row.pop("ru_marks", None)
             summary_row.pop("seg_df", None)
+            summary_row.pop("stats", None)
+            summary_row.pop("open_mtm", None)
             summary_row["out"] = html_out.name
             summary_row["_incr_reason"] = reason
             if last_bar_warn:
@@ -599,6 +759,7 @@ def _process_one_listing_code(
             rv20_bond_anchor=rt.get("rv20_bond_anchor"),
             rv5_bond_anchor=rt.get("rv5_bond_anchor"),
             fair_path_extra_trail_years=fair_path_extra_trail_years,
+            reversal_note=rt.get("reversal_note", ""),
         )
         if fallback_reason:
             summary_row["_fallback_reason"] = fallback_reason

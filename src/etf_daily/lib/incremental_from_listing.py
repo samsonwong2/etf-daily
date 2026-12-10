@@ -692,31 +692,130 @@ def extract_layout(html: str) -> dict[str, Any]:
     return _el(html)
 
 
-def _update_title_g(layout: dict[str, Any], g_by_years: dict[float, float], deltas: dict[float, float]) -> None:
-    title = layout.get("title")
-    text = ""
-    if isinstance(title, dict):
-        text = str(title.get("text") or "")
-    elif isinstance(title, str):
-        text = title
-    for years, g in g_by_years.items():
-        if not np.isfinite(g):
+def _last_upper_half_width(path_tr: dict[str, Any], rail_tr: dict[str, Any]) -> float:
+    py = np.asarray(_as_1d_list(path_tr.get("y")), dtype=float)
+    ry = np.asarray(_as_1d_list(rail_tr.get("y")), dtype=float)
+    n = min(len(py), len(ry))
+    for i in range(n - 1, -1, -1):
+        if np.isfinite(py[i]) and py[i] > 0 and np.isfinite(ry[i]):
+            return float(ry[i] / py[i] - 1.0)
+    return float("nan")
+
+
+def refresh_fair_path_legend_names(
+    traces: list[dict[str, Any]],
+    *,
+    trails: list[float],
+    g_by: dict[float, float],
+    window_by: dict[float, float],
+    realized_by: dict[float, float],
+    n_bars: int,
+    erp_ann: float,
+) -> None:
+    """Rewrite fig7–11 legend names from the last bar. Hover history stays put."""
+    from etf_daily.plots.plot_regime_transition_example import (
+        ewma_rail_legend_name,
+        fair_path_legend_name,
+        p95_rail_legend_name,
+    )
+
+    for years in trails:
+        yax = TRAIL_YAXIS.get(float(years))
+        if yax is None:
             continue
-        hz = _horizon_label(years)
-        pat = re.compile(rf"({re.escape(hz)}\s*(?:年化外推)?g≈)-?[\d.]+%")
-        text = pat.sub(rf"\g<1>{g:.1%}", text)
-        text = text.replace(f"{hz} g≈{g:.1%}".replace("%", "％"), f"{hz} g≈{g:.1%}")
-    for years, d in deltas.items():
-        if not np.isfinite(d):
+        hz = _horizon_label(float(years))
+        path_tr = _find_scatter(traces, yaxis=yax, name_contains="公平路径")
+        if path_tr is None:
             continue
-        hz = _horizon_label(years)
-        pct = f"{d:.1%}"
-        text = re.sub(rf"(上轨{re.escape(hz)}\s*)\+[\d.]+%", rf"\g<1>+{pct}", text)
-        text = re.sub(rf"(下轨{re.escape(hz)}\s*)-[\d.]+%", rf"\g<1>-{pct}", text)
-    if isinstance(title, dict):
-        layout["title"] = {**title, "text": text}
+        peers = [
+            (float(oy), float(g_by.get(float(oy), float("nan"))))
+            for oy in trails
+            if abs(float(oy) - float(years)) > 1e-12
+        ]
+        path_tr["name"] = fair_path_legend_name(
+            float(years),
+            own_g=float(g_by.get(float(years), float("nan"))),
+            peer_gs=peers,
+            window_cum=float(window_by.get(float(years), float("nan"))),
+            n_bars=int(n_bars),
+            real_g=float(realized_by.get(float(years), float("nan"))),
+            erp_ann=float(erp_ann),
+        )
+        up_p = _find_rail(traces, yaxis=yax, hz=hz, upper=True, kind="p95")
+        lo_p = _find_rail(traces, yaxis=yax, hz=hz, upper=False, kind="p95")
+        if up_p is not None:
+            asof = _last_upper_half_width(path_tr, up_p)
+            up_p["name"] = p95_rail_legend_name(hz, asof, upper=True)
+            if lo_p is not None:
+                lo_p["name"] = p95_rail_legend_name(hz, asof, upper=False)
+        up_e = _find_rail(traces, yaxis=yax, hz=hz, upper=True, kind="ewma")
+        lo_e = _find_rail(traces, yaxis=yax, hz=hz, upper=False, kind="ewma")
+        if up_e is not None:
+            asof_e = _last_upper_half_width(path_tr, up_e)
+            up_e["name"] = ewma_rail_legend_name(hz, asof_e, upper=True)
+            if lo_e is not None:
+                lo_e["name"] = ewma_rail_legend_name(hz, asof_e, upper=False)
+
+
+def append_candle_hover_cell(
+    traces: list[dict[str, Any]],
+    *,
+    close: pd.Series,
+    ohlcv_last: pd.Series,
+    new_ts: pd.Timestamp,
+    extreme: bool = False,
+) -> None:
+    """Append one candlestick hover cell when the OHLC row was just extended."""
+    from etf_daily.plots.plot_regime_transition_example import (
+        candle_hover_text,
+        trend_state_series,
+    )
+
+    key = pd.Timestamp(new_ts).normalize()
+    trend = trend_state_series(close)
+    t_state, t_dist, t_ma = "", None, None
+    if key in trend.index:
+        trow = trend.loc[key]
+        if isinstance(trow, pd.DataFrame):
+            trow = trow.iloc[-1]
+        t_state = str(trow.get("state") or "")
+        t_dist = trow.get("dist_pct")
+        t_ma = trow.get("ma20")
+    pct = None
+    raw = ohlcv_last.get("$pct_change") if hasattr(ohlcv_last, "get") else None
+    if raw is not None and not pd.isna(raw):
+        pct = float(raw)
     else:
-        layout["title"] = text
+        series = pd.to_numeric(close, errors="coerce").sort_index()
+        if key in series.index:
+            loc = series.index.get_loc(key)
+            if isinstance(loc, slice):
+                loc = loc.stop - 1
+            if isinstance(loc, int) and loc > 0 and float(series.iloc[loc - 1]) > 0:
+                pct = (float(series.iloc[loc]) / float(series.iloc[loc - 1]) - 1.0) * 100.0
+    text = candle_hover_text(
+        date_s=key.strftime("%Y-%m-%d"),
+        open_=ohlcv_last.get("$open"),
+        high=ohlcv_last.get("$high"),
+        low=ohlcv_last.get("$low"),
+        close=ohlcv_last.get("$close"),
+        pct=pct,
+        extreme=bool(extreme),
+        trend_state=t_state,
+        trend_dist=t_dist,
+        trend_ma=t_ma,
+    )
+    for tr in traces:
+        if tr.get("type") != "candlestick":
+            continue
+        xs = _as_1d_list(tr.get("x"))
+        for field in ("text", "hovertext"):
+            if tr.get(field) is None:
+                continue
+            vals = _as_1d_list(tr.get(field))
+            if len(vals) == len(xs) - 1:
+                vals.append(text)
+                tr[field] = vals
 
 
 def _refresh_title_state(layout: dict[str, Any], close: pd.Series, end_date: str) -> bool:
@@ -752,6 +851,55 @@ def _refresh_title_state(layout: dict[str, Any], close: pd.Series, end_date: str
         return False
     layout["title"] = {**title, "text": new} if isinstance(title, dict) else new
     return True
+
+
+def _apply_listing_title(
+    layout: dict[str, Any],
+    title_text: str | None,
+    close: pd.Series,
+    end_date: str,
+) -> bool:
+    """Replace the whole title when the caller built one; otherwise patch the date."""
+    if not title_text:
+        return _refresh_title_state(layout, close, end_date)
+    title = layout.get("title")
+    if isinstance(title, dict):
+        if str(title.get("text") or "") == title_text:
+            return False
+        layout["title"] = {**title, "text": title_text}
+        return True
+    if str(title or "") == title_text:
+        return False
+    layout["title"] = title_text
+    return True
+
+
+def _vol_hover_suffix(
+    close: pd.Series,
+    ohlcv_last: pd.Series,
+    *,
+    rv20_anchor: pd.Series | None,
+    rv5_anchor: pd.Series | None,
+    erp_ann: float | None,
+) -> str:
+    from etf_daily.plots.plot_regime_transition_example import _fmt_pct_rank, _fmt_vol
+
+    vals = _fig1_5_last_values(
+        close,
+        ohlcv_last,
+        rv20_anchor=rv20_anchor,
+        rv5_anchor=rv5_anchor,
+        erp_ann=erp_ann,
+    )
+    regime = str(vals.get("vol_regime") or "")
+    if not regime:
+        return ""
+    return (
+        f"<br>vol_regime={regime}"
+        f"<br>rv5={_fmt_vol(vals.get('rv5'))}"
+        f"<br>rv20={_fmt_vol(vals.get('rv20'))}"
+        f"<br>vol5_pct_120d={_fmt_pct_rank(vals.get('vol5_pct_120d'))}"
+    )
 
 
 def _customdata_text(cell: Any) -> str:
@@ -930,6 +1078,7 @@ def _extend_fig15_ref_lines(traces: list[dict[str, Any]], new_ts: pd.Timestamp) 
             continue
         if name in {"分位30%", "分位70%", "分位90%", "差额=0"} or (
             name.startswith(f"{EQUITY_ANCHOR_LABEL}公平")
+            or name.startswith(f"{EQUITY_ANCHOR_LABEL}ETF公平")
         ):
             _replace_last_x(tr, new_ts)
 
@@ -997,7 +1146,7 @@ def _append_fig1_5_overlays(
             f"公平{bars}日={_fmt_vol(vals.get(key_need))}<br>"
             f"已实现{bars}日={_fmt_vol(vals.get(key_real))}<br>"
             f"差额=已实现−公平{bars}日={_fmt_vol(vals.get(key_gap))}<br>"
-            f"公式={erp_txt}×{vol_tag}/{vol_tag}_{EQUITY_ANCHOR_LABEL}（实现波动）"
+            f"公式={erp_txt}（日历年化）×{vol_tag}/{vol_tag}_{EQUITY_ANCHOR_LABEL}ETF（实现波动）"
         )
 
     def _gap_hover(bars: int) -> str:
@@ -1241,6 +1390,7 @@ def append_fair_path_bar(
     rv5_anchor: pd.Series | None = None,
     nav_last: dict[str, float] | None = None,
     erp_ann: float | None = None,
+    mark_extreme_drop: bool = False,
 ) -> tuple[dict[float, float], dict[float, float]]:
     """Append last-bar path/rails/candles. Returns g and delta by trail years."""
     from etf_daily.plots.plot_regime_transition_example import (
@@ -1255,6 +1405,8 @@ def append_fair_path_bar(
     px_new = float(ohlcv_last["$close"])
     g_by: dict[float, float] = {}
     d_by: dict[float, float] = {}
+    window_by: dict[float, float] = {}
+    realized_by: dict[float, float] = {}
     candle_payload = dict(
         open=float(ohlcv_last["$open"]),
         high=float(ohlcv_last["$high"]),
@@ -1364,9 +1516,15 @@ def append_fair_path_bar(
         g_this = float(g_by.get(float(years), float("nan")))
         cum_s = _window_cum_return(close, float(years))
         last_cum = float(cum_s.iloc[-1]) if len(cum_s) else float("nan")
-        realized = trailing_realized_cagr_series(close, trail_years=float(years))
+        realized = trailing_realized_cagr_series(
+            close,
+            trail_years=float(years),
+            min_bars=_trail_fit_min_bars(float(years)),
+        )
         realized_arr = pd.to_numeric(realized, errors="coerce").to_numpy(dtype=float)
         last_realized = float(realized_arr[-1]) if len(realized_arr) else float("nan")
+        window_by[float(years)] = last_cum
+        realized_by[float(years)] = last_realized
         _refresh_past_realized_cagr(path_tr, realized_arr)
         if np.isfinite(last_realized):
             path_tr["name"] = _patch_legend_realized_cagr(str(path_tr.get("name") or ""), last_realized)
@@ -1412,6 +1570,22 @@ def append_fair_path_bar(
             expected_len=int(overlay_len),
             nav_last=nav_last,
         )
+    refresh_fair_path_legend_names(
+        traces,
+        trails=trails,
+        g_by=g_by,
+        window_by=window_by,
+        realized_by=realized_by,
+        n_bars=int(len(close)),
+        erp_ann=float(erp_ann) if erp_ann is not None else float("nan"),
+    )
+    append_candle_hover_cell(
+        traces,
+        close=close,
+        ohlcv_last=ohlcv_last,
+        new_ts=new_ts,
+        extreme=bool(mark_extreme_drop),
+    )
     return g_by, d_by
 
 
@@ -1576,6 +1750,26 @@ _DIAMOND_STYLES = {
 }
 
 
+def _constant_rail_y(traces: list[dict[str, Any]], name: str) -> float | None:
+    """Single y of an existing fig1 rail, which the in-page remapper recognizes."""
+    for tr in traces:
+        if str(tr.get("name") or "") != name:
+            continue
+        if str(tr.get("yaxis") or "y") not in {"y", "y1"}:
+            continue
+        ys: list[float] = []
+        for value in _as_1d_list(tr.get("y")):
+            try:
+                number = float(value)
+            except (TypeError, ValueError):
+                continue
+            if np.isfinite(number):
+                ys.append(number)
+        if ys and len({round(v, 6) for v in ys}) == 1:
+            return ys[-1]
+    return None
+
+
 def _add_newday_overlay_markers(
     traces: list[dict[str, Any]],
     *,
@@ -1586,7 +1780,9 @@ def _add_newday_overlay_markers(
     ed_marks: list[dict[str, Any]] | None,
     ru_marks: list[dict[str, Any]] | None,
     switch_side: str | None,
+    switch_row: pd.Series | None = None,
     diamonds: list[dict[str, Any]] | None,
+    vol_suffix: str = "",
 ) -> None:
     """Draw fig1 overlay markers that fire on the incremental new day.
 
@@ -1657,14 +1853,30 @@ def _add_newday_overlay_markers(
             hover=hover,
         )
 
-    if switch_side in _SWITCH_STYLES:
-        st = _SWITCH_STYLES[switch_side]
+    side = str(switch_side or "")
+    if switch_row is not None:
+        side = str(switch_row.get("switch_side") or side)
+    if side in _SWITCH_STYLES:
+        st = _SWITCH_STYLES[side]
+        from etf_daily.lib.regime_transition_plot import _causal_hover
+
+        if switch_row is not None:
+            hover = _causal_hover(switch_row)
+            if vol_suffix:
+                hover = f"{hover}{vol_suffix}"
+        else:
+            hover = (
+                f"日期={new_date}<br>动作="
+                f"{'上行分位切换' if side == 'up' else '下行分位切换'}"
+            )
+        rail = _constant_rail_y(traces, st["name"])
         _append_or_create_marker(
             traces, name=st["name"], x_ts=ts,
-            y=y_sell if switch_side == "up" else y_buy,
+            y=y_sell if side == "up" else y_buy,
+            rail_y=rail,
             symbol=st["symbol"], color=st["color"], line_color="#222",
             size=16, line_width=1.5,
-            hover=f"日期={new_date}<br>动作={'上行分位切换' if switch_side == 'up' else '下行分位切换'}",
+            hover=hover,
         )
 
     for d in diamonds or []:
@@ -1672,12 +1884,24 @@ def _add_newday_overlay_markers(
         st = _DIAMOND_STYLES.get(kind)
         if st is None:
             continue
+        row = d.get("row")
+        if row is not None:
+            from etf_daily.lib.regime_transition_plot import _posthoc_hover
+
+            series = row if isinstance(row, pd.Series) else pd.Series(row)
+            hover = _posthoc_hover(series)
+            if vol_suffix:
+                hover = f"{hover}{vol_suffix}"
+        else:
+            hover = str(d.get("hover") or "")
+        rail = _constant_rail_y(traces, st["name"])
         _append_or_create_marker(
             traces, name=st["name"], x_ts=ts,
             y=y_buy if st["side"] == "buy" else y_sell,
+            rail_y=rail,
             symbol="diamond-open", color=st["color"], line_color="#222",
             size=16, line_width=1.5,
-            hover=str(d.get("hover") or ""),
+            hover=hover,
         )
 
 
@@ -1901,6 +2125,7 @@ def sync_fig1_regime_shapes(
 
 
 _RAILS_STAMP_RE = re.compile(r"<!--\s*(fair-path-rails:[0-9a-f]+)\s*-->")
+_SCHEMA_STAMP_RE = re.compile(r"<!--\s*(page-schema:[0-9a-f]+)\s*-->")
 
 
 def read_fair_path_rails_stamp(html: str) -> str | None:
@@ -1908,15 +2133,53 @@ def read_fair_path_rails_stamp(html: str) -> str | None:
     return m.group(1) if m else None
 
 
+def read_page_schema_stamp(html: str) -> str | None:
+    m = _SCHEMA_STAMP_RE.search(html)
+    return m.group(1) if m else None
+
+
+def page_schema_stamp() -> str:
+    """Hash of the title, hover, legend and marker builders plus the label version."""
+    import inspect
+
+    from etf_daily.lib.adaptive_stage_common import METHOD_IMPL_VERSION, adaptive_book_title_html
+    from etf_daily.plots.plot_regime_transition_example import (
+        candle_hover_text,
+        ewma_rail_legend_name,
+        fair_path_hover_label,
+        fair_path_legend_name,
+        p95_rail_legend_name,
+        regime_overlay_title_html,
+    )
+
+    blobs = [
+        METHOD_IMPL_VERSION,
+        inspect.getsource(fair_path_legend_name),
+        inspect.getsource(fair_path_hover_label),
+        inspect.getsource(p95_rail_legend_name),
+        inspect.getsource(ewma_rail_legend_name),
+        inspect.getsource(candle_hover_text),
+        inspect.getsource(adaptive_book_title_html),
+        inspect.getsource(regime_overlay_title_html),
+        inspect.getsource(refresh_fair_path_legend_names),
+        inspect.getsource(append_candle_hover_cell),
+        inspect.getsource(_add_newday_overlay_markers),
+    ]
+    digest = hashlib.sha256("\n".join(blobs).encode()).hexdigest()[:16]
+    return f"page-schema:{digest}"
+
+
 def stamp_fair_path_html(path: Path) -> str:
     """Write the current fig7–11 formula id into an adaptive HTML file."""
     from etf_daily.plots.plot_regime_transition_example import fair_path_rails_stamp
 
     stamp = fair_path_rails_stamp()
+    schema = page_schema_stamp()
     file = Path(path)
     text = file.read_text(encoding="utf-8")
     text = _RAILS_STAMP_RE.sub("", text)
-    comment = f"<!-- {stamp} -->"
+    text = _SCHEMA_STAMP_RE.sub("", text)
+    comment = f"<!-- {stamp} -->\n<!-- {schema} -->"
     if "</body>" in text:
         text = text.replace("</body>", comment + "\n</body>", 1)
     else:
@@ -1944,8 +2207,10 @@ def try_incremental_html(
     ed_marks: list[dict[str, Any]] | None = None,
     ru_marks: list[dict[str, Any]] | None = None,
     switch_side: str | None = None,
+    switch_row: pd.Series | None = None,
     diamonds: list[dict[str, Any]] | None = None,
     seg_df: pd.DataFrame | None = None,
+    title_text: str | None = None,
 ) -> tuple[Path | None, str]:
     """Patch yesterday HTML. Returns (out_path, reason). reason ok|same|*fallback*."""
     prev = find_listing_html(prev_dir, code)
@@ -1978,6 +2243,9 @@ def try_incremental_html(
     # fair-path-rails stamp must match; a missing or stale stamp rebuilds in full.
     if read_fair_path_rails_stamp(html_txt) != rails_stamp:
         return None, "algo_version"
+    schema_stamp = page_schema_stamp()
+    if read_page_schema_stamp(html_txt) != schema_stamp:
+        return None, "schema_version"
     try:
         layout = decode_plotly_layout(html_txt, data_end)
     except Exception:
@@ -2010,11 +2278,13 @@ def try_incremental_html(
     if gap == "same":
         changed = _catch_up_all_ewma_rails(traces, trails)
         changed = _sync_fig1_shapes() or changed
-        changed = _refresh_title_state(layout, new_close, end_date) or changed
+        changed = _apply_listing_title(layout, title_text, new_close, end_date) or changed
         if changed:
             fig = go.Figure(data=traces, layout=layout)
             out_path.parent.mkdir(parents=True, exist_ok=True)
-            write_adaptive_html(fig, out_path, rails_stamp=rails_stamp)
+            write_adaptive_html(
+                fig, out_path, rails_stamp=rails_stamp, schema_stamp=schema_stamp
+            )
             return out_path, "ok"
         shutil.copy2(prev, out_path)
         return out_path, "same"
@@ -2025,6 +2295,16 @@ def try_incremental_html(
     ohlcv = work.copy()
     ohlcv["_d"] = pd.to_datetime(ohlcv["datetime"]).dt.normalize()
     last_row = ohlcv.loc[ohlcv["_d"].eq(new_ts)].iloc[-1]
+    side_now = switch_side
+    if switch_row is not None:
+        side_now = str(switch_row.get("switch_side") or "") or side_now
+    pct_raw = last_row.get("$pct_change") if hasattr(last_row, "get") else None
+    mark_extreme = (
+        pct_raw is not None
+        and not pd.isna(pct_raw)
+        and float(pct_raw) <= -7.0
+        and side_now != "down"
+    )
     g_by, d_by = append_fair_path_bar(
         traces,
         close=new_close,
@@ -2036,9 +2316,10 @@ def try_incremental_html(
         rv5_anchor=rv5_anchor,
         nav_last=nav_last,
         erp_ann=erp_ann,
+        mark_extreme_drop=bool(mark_extreme),
     )
-    _update_title_g(layout, g_by, d_by)
-    _refresh_title_state(layout, new_close, end_date)
+    _ = g_by, d_by
+    _apply_listing_title(layout, title_text, new_close, end_date)
     if aev:
         _add_trade_markers(
             traces,
@@ -2055,13 +2336,23 @@ def try_incremental_html(
         early_marks=early_marks,
         ed_marks=ed_marks,
         ru_marks=ru_marks,
-        switch_side=switch_side,
+        switch_side=side_now,
+        switch_row=switch_row,
         diamonds=diamonds,
+        vol_suffix=_vol_hover_suffix(
+            new_close,
+            last_row,
+            rv20_anchor=rv20_anchor,
+            rv5_anchor=rv5_anchor,
+            erp_ann=erp_ann,
+        ),
     )
     _sync_fig1_shapes()
     fig = go.Figure(data=traces, layout=layout)
     out_path.parent.mkdir(parents=True, exist_ok=True)
-    write_adaptive_html(fig, out_path, rails_stamp=rails_stamp)
+    write_adaptive_html(
+        fig, out_path, rails_stamp=rails_stamp, schema_stamp=schema_stamp
+    )
     _ = safe
     _ = start_in_name
     return out_path, "ok"
@@ -2140,7 +2431,7 @@ def write_book_csvs(
         baseline_w = px_w.regime.to_numpy(object)
     baseline_seg_df = segments(baseline_w, dates, close_w)
     baseline_diff = float(np.mean(baseline_w != px_w.regime.to_numpy(object)))
-    aev, stats, _open_mtm = simulate_adaptive_book(px_w, rules=pool._rules_for_sim(cfg))
+    aev, stats, open_mtm = simulate_adaptive_book(px_w, rules=pool._rules_for_sim(cfg))
     px_fix = prepare_features(ev, ohlcv, method=FIXED_HYBRID_RULES["method"])
     px_fx_w = px_fix[(px_fix.as_of >= start_date) & (px_fix.as_of <= end_date)].reset_index(drop=True)
     _, stats_fx, _ = simulate_adaptive_book(
@@ -2264,4 +2555,6 @@ def write_book_csvs(
         ed_marks=ed_marks,
         ru_marks=ru_marks,
         seg_df=seg_df,
+        stats=stats,
+        open_mtm=open_mtm,
     )

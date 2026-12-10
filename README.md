@@ -36,7 +36,7 @@ Only `listing` writes the HTML under `$PLOTLY_ROOT/20261026_from_listing`. The d
 etf-daily etl
 etf-daily pool
 etf-daily cluster-review
-etf-daily regime --skip-rebuild --skip-html
+etf-daily regime --skip-html
 etf-daily listing --as-of 2026-10-26
 etf-daily hrp --as-of 2026-10-26
 etf-daily hrp --dist-t 0.8 --as-of 2026-10-26
@@ -45,7 +45,7 @@ etf-daily forward --listing-dir "$PLOTLY_ROOT/20261026_from_listing"
 etf-daily forward-page --listing-dir "$PLOTLY_ROOT/20261026_from_listing"
 ```
 
-`listing` is incremental unless the shell is run with `INCREMENTAL=0`. Figure 12 runs unless `FIG12=0`.
+`listing` is incremental unless the shell is run with `INCREMENTAL=0`. A change to the page text, hover, legend, or regime-label version redraws that name in full once, then later nights append again. Figure 12 runs unless `FIG12=0`.
 
 `scripts/accept_eod.sh --as-of YYYY-MM-DD --next-day YYYY-MM-DD` runs etl, pool, cluster-review for that date, regime, listing, `hrp --dist-t 0.8`, triggers, and the morning receipt. It exits first if `config.env` or a paths json is missing.
 
@@ -71,9 +71,9 @@ Builds the candidate pool. Writes `cluster_mapping.csv` and `cluster_mapping_sel
 
 Audits `cluster_mapping_selected.csv` against the full `cluster_mapping.csv` from the same select run. `--future-end` defaults to today.
 
-### `etf-daily regime --skip-rebuild --skip-html`
+### `etf-daily regime --skip-html`
 
-Updates the regime-transition signal shard for the month of `--as-of` (today when omitted). `--skip-rebuild` skips the reversal-metric rebuild. `--skip-html` skips the regime HTML. The shard lives under `runtime/decision_packs/20260720`. `listing` reads it.
+Updates the regime-transition signal shard for the month of `--as-of` (today when omitted) and rebuilds reversal labels. `--skip-html` skips the regime HTML. The shard lives under `runtime/decision_packs/20260720`. `listing` reads it. `--skip-rebuild` skips the reversal rebuild and is only for a signal-only refresh; do not combine it with HTML that reads reversal columns.
 
 ### `etf-daily listing --as-of 2026-10-26`
 

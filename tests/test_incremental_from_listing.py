@@ -652,6 +652,66 @@ def test_append_fair_path_bar_refreshes_realized_cagr():
     assert f"实现CAGR≈{float(realized.iloc[-1]):.1%}" in traces[1]["name"]
 
 
+def test_append_fair_path_bar_one_month_uses_window_min_bars():
+    from etf_daily.plots.plot_regime_transition_example import (
+        _fmt_vol,
+        _trail_fit_min_bars,
+        trailing_realized_cagr_series,
+    )
+
+    rng = np.random.default_rng(3)
+    n = 80
+    years = 1.0 / 12.0
+    idx = pd.bdate_range("2024-01-02", periods=n)
+    close = pd.Series(100 * np.exp(np.cumsum(rng.normal(0.0004, 0.01, n))), index=idx)
+    min_bars = _trail_fit_min_bars(years)
+    realized = trailing_realized_cagr_series(close, trail_years=years, min_bars=min_bars)
+    wrong = trailing_realized_cagr_series(close, trail_years=years)
+    assert float(realized.iloc[-1]) != float(wrong.iloc[-1])
+    xs = [d.strftime("%Y-%m-%d") for d in idx[:-1]]
+    stale = (
+        "日期=2024-01-02<br>"
+        "公平路径(自有log趋势·1个月, 诊断)=1.0000<br>"
+        "当日实现年化(1个月)=1.00%"
+    )
+    traces = [
+        {
+            "type": "candlestick",
+            "yaxis": "y14",
+            "name": "K线(净)",
+            "x": list(xs),
+            "open": close.iloc[:-1].tolist(),
+            "high": close.iloc[:-1].tolist(),
+            "low": close.iloc[:-1].tolist(),
+            "close": close.iloc[:-1].tolist(),
+        },
+        {
+            "type": "scatter",
+            "yaxis": "y14",
+            "name": "公平路径(自有log趋势·1个月 年化外推g≈1.0%, 诊断)",
+            "x": list(xs),
+            "y": close.iloc[:-1].tolist(),
+            "customdata": [stale] * (n - 1),
+        },
+    ]
+    last = pd.Series(
+        {"$open": close.iloc[-1], "$high": close.iloc[-1], "$low": close.iloc[-1], "$close": close.iloc[-1]}
+    )
+    append_fair_path_bar(
+        traces,
+        close=close,
+        ohlcv_last=last,
+        new_ts=idx[-1],
+        trails=[years],
+        asset_name="测试ETF",
+    )
+    text = traces[1]["customdata"][-1]
+    text = text if isinstance(text, str) else text[0]
+    assert f"当日实现年化(1个月)={_fmt_vol(float(realized.iloc[-1]))}" in text
+    assert "公平路径(自有log趋势·1个月, 诊断)=" in text
+    assert "年化外推g≈" not in text
+
+
 def test_refresh_title_state_updates_trend_note_and_end_date():
     from etf_daily.lib.incremental_from_listing import _refresh_title_state
 

@@ -5,10 +5,13 @@
 #   PY=~/etf-daily-output/python/envs/py312/bin/python ./scripts/daily_regime_transition_validation.sh
 #   AS_OF=2026-07-27 PY=... ./scripts/daily_regime_transition_validation.sh
 #
-# 仅跑 ① 验证（跳过 ②③）——最快日更；不需要刷新反转标签/事件匹配时用:
+# 日常收盘（①验证 + ②反转标签，跳过 ③ HTML；listing 读反转列）:
+#   etf-daily regime --skip-html
+# 仅跑 ①（信号打分，不刷新反转标签，也不画 HTML）:
 #   SKIP_REBUILD=1 SKIP_HTML=1 AS_OF=2026-07-27 PY=... ./scripts/daily_regime_transition_validation.sh
 # 说明: SKIP_REBUILD=1 跳过 ② rebuild_reversal_event_metrics（第二次加载 panel +
-#   重算反转标签）。信号打分/go_nogo 仍更新。若下游 HTML/OPS 依赖反转列，勿跳过。
+#   重算反转标签）。信号打分/go_nogo 仍更新。SKIP_REBUILD=1 且 SKIP_HTML!=1 时打 WARN：
+#   页面上的反转列会停在旧文件。下游 HTML/OPS 依赖反转列时勿跳过 ②。
 #
 # EOD 当月按天增量（默认）: 保留 ${MONTH}.signals.csv，只清 .done，backtest 只打
 #   as_of > 已有最大日 的新交易日。整月重算兜底:
@@ -124,16 +127,33 @@ echo "=== ① regime transition validation ==="
   --jobs "${JOBS}" \
   "${LIVE_ARGS[@]+"${LIVE_ARGS[@]}"}"
 
+print_reversal_max() {
+  local csv="${OUT_DIR}/signals_with_reversal_labels.csv"
+  if [[ ! -f "${csv}" ]]; then
+    echo "[INFO] reversal max as_of: missing (${csv})"
+    return
+  fi
+  local mx
+  mx="$("${PY}" -c 'import pandas as pd, sys; s = pd.read_csv(sys.argv[1], usecols=["as_of"]); print(pd.to_datetime(s["as_of"]).max().date())' "${csv}")"
+  echo "[INFO] reversal max as_of: ${mx}"
+}
+
 run_rebuild_and_plot() {
   if [[ "${SKIP_REBUILD}" != "1" ]]; then
     echo ""
     echo "=== ② rebuild reversal labels + event match ==="
+    # Full pass measured 37s on 2026-12-10 (~36k signal rows). Under 3 minutes,
+    # so the nightly job recomputes every row instead of patching the old file.
     "${PY}" src/etf_daily/regime/rebuild_reversal_event_metrics.py \
       --validation-dir "${OUT_DIR}" \
       "${LIVE_ARGS[@]+"${LIVE_ARGS[@]}"}"
   else
     echo "[SKIP] ② rebuild_reversal_event_metrics (SKIP_REBUILD=1)"
+    if [[ "${SKIP_HTML}" != "1" ]]; then
+      echo "[WARN] SKIP_REBUILD=1 while HTML is still drawn; reversal columns stay on the previous file"
+    fi
   fi
+  print_reversal_max
 
   if [[ "${SKIP_HTML}" != "1" ]]; then
     echo ""

@@ -19,8 +19,8 @@ listing/morning.html
 exit 1 iff any check status is fail
 ```
 
-Any fail hides the short list (STOP). go_nogo and a stale reversal file are
-warnings, so the normal SKIP_REBUILD day is WARN with the list still shown.
+Any fail hides the short list (STOP). go_nogo, and a reversal file more than
+3 trading days behind --as-of, are warnings, so the list is still shown.
 """
 
 from __future__ import annotations
@@ -48,6 +48,7 @@ DEFAULT_VALIDATION_REL = (
 GO_NOGO_WARN = "go_nogo pass 不是 true（这是模型校准，不是文件是否齐）"
 EMPTY_LIST = "今天没有同时过门槛又有触发价的名字"
 STOP_LINE = "STOP 这页不是今天。下面没有短名单。"
+REVERSAL_STALE_SESSIONS = 3
 
 
 def _project_root() -> Path:
@@ -86,6 +87,13 @@ def parse_day(value: Any) -> date | None:
     if pd.isna(parsed):
         return None
     return parsed.date()
+
+
+def reversal_sessions_behind(reversal_day: date, as_of: date) -> int:
+    """Weekday sessions in [reversal_day, as_of). 0 when the file is current."""
+    if reversal_day >= as_of:
+        return 0
+    return int(len(pd.bdate_range(reversal_day, as_of, inclusive="left")))
 
 
 def cell_missing(value: Any) -> bool:
@@ -350,7 +358,10 @@ def build_receipt(
             days = [item for item in parsed if item is not None]
             if days:
                 reversal_day = max(days)
-    if reversal_day is not None and reversal_day >= as_of:
+    lag = (
+        reversal_sessions_behind(reversal_day, as_of) if reversal_day is not None else None
+    )
+    if reversal_day is not None and lag is not None and lag <= REVERSAL_STALE_SESSIONS:
         checks.append(_check("reversal", "ok", reversal_day.isoformat()))
     else:
         shown = "缺失" if reversal_day is None else reversal_day.isoformat()

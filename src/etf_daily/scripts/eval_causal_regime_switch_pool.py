@@ -8,7 +8,9 @@
   - 各类别召回
 
 回顾真值（仅评估用，含前瞻）：大幅摆动峰谷切上涨/下跌，其余为横盘。
-候选方法均为因果。
+候选方法均为因果。短趋势不回头并进左邻：一段趋势要连续 min_seg 根，
+才从确认日起生效，确认前保持当时已经生效的标签（序列开头视为横盘）。
+横盘当天生效。merge_short_segments 仍是事后合并，只留给对照，不进标签。
 """
 from __future__ import annotations
 
@@ -323,7 +325,11 @@ def causal_confirmed_swing_truth(
 
 
 def merge_short_segments(labels: np.ndarray, *, min_bars: int = 10) -> np.ndarray:
-    """Merge trend segments shorter than min_bars into neighboring labels (prefer range)."""
+    """Merge trend segments shorter than min_bars into neighboring labels.
+
+    Retrospective: a short leading trend can be rewritten from its right
+    neighbor, so this is not a label the page or the trainer may use.
+    """
     labs = np.asarray(labels, dtype=object).copy()
     n = len(labs)
     if n == 0 or min_bars <= 1:
@@ -349,6 +355,36 @@ def merge_short_segments(labels: np.ndarray, *, min_bars: int = 10) -> np.ndarra
         if not changed:
             break
     return np.asarray(labs, dtype=object)
+
+
+def merge_short_segments_asof(labels: np.ndarray, *, min_bars: int = 10) -> np.ndarray:
+    """Confirm a trend only after ``min_bars`` consecutive raw bars.
+
+    ``A(t)`` is the raw label when it is ``range`` or the current run has
+    already lasted ``min_bars`` bars. Otherwise it stays on the label in force
+    at the bar before this run, or ``range`` when the series itself starts
+    there. A later bar never rewrites ``A(s)`` for ``s < t``. ``range``
+    replaces a trend the same day; an opposite trend replaces it only after
+    ``min_bars`` consecutive bars.
+    """
+    raw = np.asarray(labels, dtype=object)
+    n = len(raw)
+    if n == 0 or min_bars <= 1:
+        return raw.copy()
+    out = np.empty(n, dtype=object)
+    run_start = 0
+    for t in range(n):
+        lab = raw[t]
+        if t > 0 and lab != raw[t - 1]:
+            run_start = t
+        run_len = t - run_start + 1
+        if lab == "range" or run_len >= min_bars:
+            out[t] = lab
+        elif run_start == 0:
+            out[t] = "range"
+        else:
+            out[t] = out[run_start - 1]
+    return out
 
 
 def apply_lowvol_range_bias(
@@ -390,7 +426,7 @@ def apply_lowvol_range_bias(
 
 
 def finalize_regime_labels(labels: np.ndarray, px: pd.DataFrame, *, min_seg: int = 10) -> np.ndarray:
-    """Shared post-process: low-vol → range, then squash short directional blips."""
+    """Shared post-process: low-vol → range, then confirm trends without look-ahead."""
     labs = np.asarray(labels, dtype=object)
     if "rv20_pct_252" in px.columns:
         labs = apply_lowvol_range_bias(
@@ -401,7 +437,7 @@ def finalize_regime_labels(labels: np.ndarray, px: pd.DataFrame, *, min_seg: int
         )
     ms = int(min_seg or 0)
     if ms > 1:
-        labs = merge_short_segments(labs, min_bars=ms)
+        labs = merge_short_segments_asof(labs, min_bars=ms)
     return np.asarray(labs, dtype=object)
 
 

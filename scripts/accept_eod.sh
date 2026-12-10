@@ -69,7 +69,7 @@ echo "accept 3/8 cluster review"
   --mapping-csv "${TEMP_DIR}/cluster_mapping.csv"
 
 echo "accept 4/8 regime validation"
-"$PY" -m etf_daily regime --as-of "${AS_OF}" --skip-rebuild --skip-html
+"$PY" -m etf_daily regime --as-of "${AS_OF}" --skip-html
 
 echo "accept 5/8 from_listing"
 "$PY" -m etf_daily listing --as-of "${AS_OF}"

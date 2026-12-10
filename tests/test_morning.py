@@ -311,6 +311,28 @@ def test_stale_reversal_is_warn(tmp_path: Path):
     assert "<table>" in page
 
 
+def test_reversal_within_three_sessions_is_ok(tmp_path: Path):
+    world = _world(tmp_path)
+    (world["validation"] / "signals_with_reversal_labels.csv").write_text(
+        "as_of\n2026-09-22\n", encoding="utf-8"
+    )
+    rc, receipt, page = _run(world)
+    assert rc == 0
+    assert receipt["label"] == "TODAY"
+    assert "悬停里的验证不是今天" not in page
+
+
+def test_reversal_four_sessions_behind_is_warn(tmp_path: Path):
+    world = _world(tmp_path)
+    (world["validation"] / "signals_with_reversal_labels.csv").write_text(
+        "as_of\n2026-09-18\n", encoding="utf-8"
+    )
+    rc, receipt, page = _run(world)
+    assert rc == 0
+    assert receipt["label"] == "WARN"
+    assert "2026-09-18" in page
+
+
 def test_both_warns_join_with_semicolon(tmp_path: Path):
     world = _world(tmp_path)
     (world["validation"] / "go_nogo.json").write_text("{}", encoding="utf-8")
