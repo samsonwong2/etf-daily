@@ -12,5 +12,6 @@ configs/production_regime_switch_ewma_shrink.json
 temp/
 runtime/
 *.html
+!examples/listing/*.html
 *:Zone.Identifier
 .gstack/
